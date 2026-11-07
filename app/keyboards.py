@@ -4,6 +4,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.cart import format_price, line_label, make_cart_key
 from app.menu import Dish, Menu
+from app.stoplist import dish_is_stopped, extra_item, size_is_stopped
 
 
 def _button(text: str, data: str) -> InlineKeyboardButton:
@@ -29,36 +30,50 @@ def categories_keyboard(menu: Menu, cart: dict | None = None) -> InlineKeyboardM
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def dishes_keyboard(menu: Menu, category_id: str, cart: dict | None = None) -> InlineKeyboardMarkup:
+def dishes_keyboard(
+    menu: Menu, category_id: str, cart: dict | None = None, stopped: set[str] | None = None
+) -> InlineKeyboardMarkup:
     """Список блюд. Если у блюда один вариант без добавок, показываем количество прямо на кнопке."""
     cart = cart or {}
+    stopped = stopped or set()
     allows_extras = menu.categories[category_id].allows_extras
     rows = []
     for dish in menu.dishes_in(category_id):
         qty = 0
         if not allows_extras and len(dish.sizes) == 1:
             qty = cart.get(make_cart_key(dish.id, 0, []), 0)
-        rows.append([_button(_dish_button_text(dish, qty), f"dish:{dish.id}")])
+        text = f"🚫 {dish.name} — нет в наличии" if dish_is_stopped(dish, stopped) else _dish_button_text(dish, qty)
+        rows.append([_button(text, f"dish:{dish.id}")])
     rows.append([_button("⬅️ Категории", "categories")])
     rows.append([_button(_cart_button_text(cart), "cart")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def sizes_keyboard(dish: Dish) -> InlineKeyboardMarkup:
-    rows = [
-        [_button(f"{size.label} — {format_price(size.price)}", f"size:{dish.id}:{index}")]
-        for index, size in enumerate(dish.sizes)
-    ]
+def sizes_keyboard(dish: Dish, stopped: set[str] | None = None) -> InlineKeyboardMarkup:
+    stopped = stopped or set()
+    rows = []
+    for index, size in enumerate(dish.sizes):
+        if size_is_stopped(dish, index, stopped):
+            text = f"🚫 {size.label} — нет в наличии"
+        else:
+            text = f"{size.label} — {format_price(size.price)}"
+        rows.append([_button(text, f"size:{dish.id}:{index}")])
     rows.append([_button("⬅️ Назад", f"cat:{dish.category}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def extras_keyboard(menu: Menu, dish_id: int, size_index: int, selected: list[int]) -> InlineKeyboardMarkup:
+def extras_keyboard(
+    menu: Menu, dish_id: int, size_index: int, selected: list[int], stopped: set[str] | None = None
+) -> InlineKeyboardMarkup:
     """Выбор добавок: нажатие включает или выключает добавку."""
+    stopped = stopped or set()
     rows = []
     for extra in menu.extras.values():
-        mark = "✅" if extra.id in selected else "➕"
-        text = f"{mark} {extra.name} (+{format_price(extra.price)})"
+        if extra_item(extra.id) in stopped:
+            text = f"🚫 {extra.name} — нет в наличии"
+        else:
+            mark = "✅" if extra.id in selected else "➕"
+            text = f"{mark} {extra.name} (+{format_price(extra.price)})"
         rows.append([_button(text, f"extra:{dish_id}:{size_index}:{extra.id}")])
     rows.append([_button("🛒 Добавить в корзину", f"extras_done:{dish_id}:{size_index}")])
     rows.append([_button("⬅️ Назад", f"cat:{menu.dishes[dish_id].category}")])
@@ -89,3 +104,8 @@ def confirm_keyboard() -> InlineKeyboardMarkup:
             [_button("❌ Отменить", "cancel_order")],
         ]
     )
+
+
+def unblock_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    """Для менеджера: снять с клиента блокировку за неявки."""
+    return InlineKeyboardMarkup(inline_keyboard=[[_button("Разблокировать клиента", f"m:ub:{user_id}")]])

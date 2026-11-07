@@ -1,0 +1,9 @@
+# Одна резервная копия. Запускается таймером shawarma-backup.timer.
+[Unit]
+Description=Резервная копия ботов предзаказа
+
+[Service]
+Type=oneshot
+User=ПОЛЬЗОВАТЕЛЬ
+WorkingDirectory=ПАПКА_ПРОЕКТА
+ExecStart=ПАПКА_ПРОЕКТА/venv/bin/python -m app backup --send

@@ -16,12 +16,13 @@ from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
 from app.alerts import Alerts
 from app.config import Settings
+from app.db import Database
 from app.runner import Timing, run_points
-from tests.helpers import MENU_B, STAFF_B, FakeSession, make_config, token
+from tests.helpers import MENU_B, STAFF_A, STAFF_B, FakeSession, make_config, token
 
 FAST = Timing(
     polling_timeout=0, watchdog_every=0.02, alert_after=0.15, restart_after=0.4, staff_check_every=0.1,
-    retry_min=0.02, retry_max=0.1, stable_after=10, drain_timeout=2,
+    retry_min=0.02, retry_max=0.1, stable_after=10, drain_timeout=2, maintenance_every=0.05,
 )
 
 
@@ -82,7 +83,7 @@ class World:
 def two_points():
     return [
         make_config(),
-        make_config(slug="b", number=2, staff=STAFF_B, name="Точка Б", menu=MENU_B),
+        make_config(slug="b", number=2, staff=STAFF_B, manager=-2002, name="Точка Б", menu=MENU_B),
     ]
 
 
@@ -158,7 +159,7 @@ def test_long_network_loss_alerts_once_then_recovers(tmp_path):
     async def run():
         world = World(tmp_path, [make_config()], Timing(
             polling_timeout=0, watchdog_every=0.02, alert_after=0.1, restart_after=100, staff_check_every=100,
-            retry_min=0.02, retry_max=0.1, stable_after=10, drain_timeout=2,
+            retry_min=0.02, retry_max=0.1, stable_after=10, drain_timeout=2, maintenance_every=0.05,
         ))
         good = token(1)
 
@@ -188,7 +189,7 @@ def test_two_running_copies_are_noticed(tmp_path):
     async def run():
         world = World(tmp_path, [make_config()], Timing(
             polling_timeout=0, watchdog_every=0.02, alert_after=0.1, restart_after=100, staff_check_every=100,
-            retry_min=0.02, retry_max=0.1, stable_after=10, drain_timeout=2,
+            retry_min=0.02, retry_max=0.1, stable_after=10, drain_timeout=2, maintenance_every=0.05,
         ))
 
         def conflict(method):
@@ -229,7 +230,7 @@ def test_bot_removed_from_staff_chat_alerts_before_first_order(tmp_path):
         await world.run(0.3)
         assert "Точка Б" in world.alert_texts() and "не видит чат сотрудников" in world.alert_texts()
         assert world.polls(token(2)) > 0  # бот продолжает работать
-        assert world.alert_texts().count("не видит чат") == 1  # без повторов каждую проверку
+        assert world.alert_texts().count("не видит чат сотрудников") == 1  # без повторов каждую проверку
 
     asyncio.run(run())
 
@@ -251,6 +252,42 @@ def test_optional_startup_steps_cannot_stop_the_bot(tmp_path):
         assert world.created[token(1)] == 1  # бот не перезапускался
         assert world.polls(token(1)) > 5
         assert world.alert_texts() == ""
+
+    asyncio.run(run())
+
+
+def test_button_pressed_during_downtime_beats_the_auto_cancel_timer(tmp_path):
+    """Сотрудник принял заказ, пока бот был выключен: заказ не должен отмениться при запуске."""
+
+    async def run():
+        db = Database(tmp_path / "a.db")
+        await db.open()
+        created = int(time.time()) - 15 * 60
+        order_id = await db.create_order(777, "c", "Иван", [{"label": "Чай", "qty": 1}], 210, 30, now=created)
+        await db.mark_delivered(order_id, 5, [], created)
+        await db.close()
+
+        world = World(tmp_path, [make_config()])
+        pending = FakeSession()
+        pending.updates = [
+            Update(
+                update_id=1,
+                callback_query=CallbackQuery(
+                    id="1", chat_instance="1", data=f"o:a:{order_id}:10",
+                    from_user=User(id=500, is_bot=False, first_name="Петя"),
+                    message=Message(
+                        message_id=5, date=created, chat=Chat(id=STAFF_A, type="supergroup"), text="заказ",
+                    ),
+                ),
+            )
+        ]
+        world.sessions[token(1)] = pending
+        await world.run(0.4)
+
+        check = Database(tmp_path / "a.db")
+        await check.open()
+        assert (await check.get_order(order_id))["status"] == "accepted"
+        await check.close()
 
     asyncio.run(run())
 

@@ -16,6 +16,7 @@ from aiogram.exceptions import (
 )
 from aiogram.methods import SendMessage
 
+from app.config import Limits
 from tests.helpers import CLIENT_ID, MENU_A, MENU_B, STAFF_A, STAFF_B, FakeSession, Harness, make_config
 
 
@@ -45,12 +46,13 @@ def test_full_order_reaches_staff_and_database(tmp_path):
         await h.text("15")
         await h.tap("confirm")
 
-        assert "принят" in h.session.last_screen()
+        assert "отправлен" in h.session.last_screen()
         staff = h.session.sent_to(STAFF_A)
         assert len(staff) == 1 and "Иван" in staff[0] and "16,60 руб." in staff[0] and "№1" in staff[0]
 
         orders = await h.point.db.list_orders()
         assert len(orders) == 1 and orders[0]["total"] == 1660 and orders[0]["status"] == "new"
+        assert orders[0]["staff_message_id"] is not None
         assert json.loads(orders[0]["items"])[0]["unit_price"] == 1450  # цена на момент заказа
         await h.stop()
 
@@ -116,7 +118,7 @@ def test_staff_chat_unreachable_client_is_told_the_truth(tmp_path):
         await h.tap("confirm")
 
         screen = h.session.last_screen()
-        assert "Не получилось передать" in screen and "принят" not in screen
+        assert "Не получилось передать" in screen and "отправлен" not in screen
         orders = await h.point.db.list_orders()
         assert [o["status"] for o in orders] == ["undelivered"]
         assert len(h.alerts._queue) == 1 and "не дошёл" in h.alerts._queue[0]
@@ -124,7 +126,7 @@ def test_staff_chat_unreachable_client_is_told_the_truth(tmp_path):
         # Починили чат: тот же экран позволяет повторить, корзина на месте.
         broken["on"] = False
         await h.tap("confirm")
-        assert "принят" in h.session.last_screen()
+        assert "отправлен" in h.session.last_screen()
         assert [o["status"] for o in await h.point.db.list_orders()] == ["undelivered", "new"]
         assert len(h.session.sent_to(STAFF_A)) == 1
         await h.stop()
@@ -145,7 +147,7 @@ def test_short_network_failure_is_retried(tmp_path):
         h = await Harness(make_config(), tmp_path, FakeSession(fail=fail)).start()
         await h.fill_cart_and_reach_confirm()
         await h.tap("confirm")
-        assert "принят" in h.session.last_screen()
+        assert "отправлен" in h.session.last_screen()
         assert len(h.session.sent_to(STAFF_A)) == 1
         await h.stop()
 
@@ -307,7 +309,7 @@ def test_cart_and_step_survive_restart(tmp_path):
 
         after = await Harness(make_config(), tmp_path).start()
         await after.tap("confirm")
-        assert "принят" in after.session.last_screen()
+        assert "отправлен" in after.session.last_screen()
         assert len(await after.point.db.list_orders()) == 1
         await after.stop()
 
@@ -360,7 +362,7 @@ def test_client_flow_is_ignored_in_group_chats(tmp_path):
         await h.text("/start", chat_id=STAFF_A, chat_type="supergroup")
         await h.text("обычная болтовня персонала", chat_id=STAFF_A, chat_type="supergroup")
         await h.tap("cart", chat_id=STAFF_A, chat_type="supergroup")
-        assert h.session.requests == []
+        assert h.session.texts_in(STAFF_A) == [] and h.session.answers() == []
         await h.stop()
 
     scenario(run())
@@ -372,7 +374,7 @@ def test_two_points_share_nothing(tmp_path):
     async def run():
         a = await Harness(make_config(), tmp_path).start()
         b = await Harness(
-            make_config(slug="b", number=2, staff=STAFF_B, name="Точка Б", menu=MENU_B), tmp_path
+            make_config(slug="b", number=2, staff=STAFF_B, manager=-2002, name="Точка Б", menu=MENU_B), tmp_path
         ).start()
 
         await a.fill_cart_and_reach_confirm(name="Иван из А")
@@ -422,7 +424,7 @@ def test_handler_crash_is_contained(tmp_path):
 
         h.point.db.create_order = original
         await h.tap("confirm")
-        assert "принят" in h.session.last_screen()
+        assert "отправлен" in h.session.last_screen()
         await h.stop()
 
     scenario(run())
@@ -506,20 +508,21 @@ def test_chat_migration_is_handled_and_remembered(tmp_path):
         h = await Harness(make_config(), tmp_path, FakeSession(fail=fail)).start()
         await h.fill_cart_and_reach_confirm()
         await h.tap("confirm")
-        assert "принят" in h.session.last_screen()
+        assert "отправлен" in h.session.last_screen()
         assert len(h.session.sent_to(new_id)) == 1
         assert "сменил id" in h.alerts._queue[0]
         await h.stop()
 
         # После перезапуска бот сразу пишет в новый чат.
-        after = await Harness(make_config(), tmp_path).start()
+        roomy = Limits(max_active_orders=5)
+        after = await Harness(make_config(limits=roomy), tmp_path).start()
         await after.fill_cart_and_reach_confirm()
         await after.tap("confirm")
         assert len(after.session.sent_to(new_id)) == 1 and after.session.sent_to(STAFF_A) == []
         await after.stop()
 
         # А если в конфиге указан другой чат, старая подмена не действует.
-        other = await Harness(make_config(staff=-5555), tmp_path).start()
+        other = await Harness(make_config(staff=-5555, limits=roomy), tmp_path).start()
         await other.fill_cart_and_reach_confirm()
         await other.tap("confirm")
         assert len(other.session.sent_to(-5555)) == 1

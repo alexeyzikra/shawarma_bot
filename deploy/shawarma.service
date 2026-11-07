@@ -1,0 +1,22 @@
+# Автозапуск бота. Как установить, написано в README.md.
+[Unit]
+Description=Telegram-боты предзаказа
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+User=ПОЛЬЗОВАТЕЛЬ
+WorkingDirectory=ПАПКА_ПРОЕКТА
+ExecStart=ПАПКА_ПРОЕКТА/venv/bin/python -m app
+# Упал — запустить снова через 5 секунд, сколько бы раз это ни случилось.
+Restart=always
+RestartSec=5
+# Программа каждые 20 секунд сообщает «я жива». Зависла на минуту — systemd её перезапустит.
+WatchdogSec=60
+# Дать время доделать начатые заказы при остановке.
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

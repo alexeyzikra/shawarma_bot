@@ -23,7 +23,6 @@ from app.cart import (
     clean_cart,
     format_cart_text,
     format_price,
-    items_summary_text,
     line_label,
     make_cart_key,
 )
@@ -36,16 +35,34 @@ from app.keyboards import (
     name_keyboard,
     sizes_keyboard,
 )
+from app.orders import (
+    ACCEPTED,
+    CANCELLED,
+    NEW,
+    READY,
+    SENDING,
+    UNDELIVERED,
+    client_cancel_keyboard,
+    order_text,
+    refresh_staff_message,
+    staff_keyboard,
+)
+from app.outbox import flush_outbox, to_manager, to_staff
 from app.point import DeliveryError, Point
+from app.rules import allowed_minutes, closed_text, order_barrier, pickup_clock
+from app.stoplist import dish_is_stopped, extra_item, size_is_stopped, unavailable_lines
 from app.telegram import ack, show, show_keyboard
 
 MAX_NAME_LENGTH = 40
 MIN_MINUTES = 1
-MAX_MINUTES = 120
 MAX_SUPPORT_TEXT = 2000
+# Больше этого в одной строке корзины или строк в корзине кнопки Telegram не вместят.
+MAX_LINE_QTY = 20
+MAX_CART_LINES = 15
 # Экран подтверждения старше этого срока нельзя подтвердить вслепую: время
 # прихода устарело. Например, клиент нажал кнопку, пока бот был выключен.
 CONFIRM_MAX_AGE = timedelta(minutes=15)
+OUT_OF_STOCK = "Сейчас этого нет в наличии 😔"
 
 
 class OrderStates(StatesGroup):
@@ -71,6 +88,22 @@ async def get_cart(state: FSMContext, point: Point) -> dict:
     return cart
 
 
+async def drop_unavailable(state: FSMContext, point: Point, cart: dict) -> tuple[dict, list[str]]:
+    """Убирает из корзины то, что персонал успел поставить в стоп-лист, пока клиент выбирал."""
+    stopped = await point.db.stopped_items()
+    gone = unavailable_lines(point.menu, cart, stopped)
+    if not gone:
+        return cart, []
+    labels = [line_label(point.menu, key) for key in gone]
+    cart = {key: qty for key, qty in cart.items() if key not in gone}
+    await state.update_data(cart=cart)
+    return cart, labels
+
+
+def gone_text(labels: list[str]) -> str:
+    return "Пока вы выбирали, закончилось: " + ", ".join(labels) + ". Мы убрали это из корзины."
+
+
 def callback_ints(callback: CallbackQuery, count: int) -> list[int] | None:
     """Разбирает числа из данных кнопки "dish:1:2". None — кнопка старого формата."""
     parts = callback.data.split(":")[1:]
@@ -92,12 +125,22 @@ async def show_menu_changed(callback: CallbackQuery, state: FSMContext, point: P
     await ack(callback)
 
 
-async def add_cart_line(state: FSMContext, point: Point, dish_id: int, size_index: int, extras: list[int]) -> str:
+async def add_cart_line(state: FSMContext, point: Point, dish_id: int, size_index: int, extras: list[int]) -> str | None:
+    """Кладёт позицию в корзину и возвращает её название. None — корзина уже полна."""
     cart = await get_cart(state, point)
     key = make_cart_key(dish_id, size_index, extras)
+    if cart.get(key, 0) >= MAX_LINE_QTY or (key not in cart and len(cart) >= MAX_CART_LINES):
+        return None
     cart[key] = cart.get(key, 0) + 1
     await state.update_data(cart=cart)
     return line_label(point.menu, key)
+
+
+async def show_dishes(callback: CallbackQuery, state: FSMContext, point: Point, category_id: str) -> None:
+    cart = await get_cart(state, point)
+    stopped = await point.db.stopped_items()
+    title = point.menu.categories[category_id].title
+    await show(callback, title, dishes_keyboard(point.menu, category_id, cart, stopped))
 
 
 async def finish_selection(
@@ -109,18 +152,17 @@ async def finish_selection(
         await state.update_data(building={"dish_id": dish_id, "size_index": size_index, "extras": []})
         size = dish.sizes[size_index]
         title = dish.name + (f" ({size.label})" if size.label else "")
+        stopped = await point.db.stopped_items()
         await show(
             callback,
             f"{title}\n\nВыберите добавки (можно несколько или ни одной) и нажмите «Добавить в корзину»:",
-            extras_keyboard(point.menu, dish_id, size_index, []),
+            extras_keyboard(point.menu, dish_id, size_index, [], stopped),
         )
         await ack(callback)
         return
     label = await add_cart_line(state, point, dish_id, size_index, [])
-    cart = await get_cart(state, point)
-    category = point.menu.categories[dish.category]
-    await show(callback, category.title, dishes_keyboard(point.menu, category.id, cart))
-    await ack(callback, f"Добавлено: {label}")
+    await show_dishes(callback, state, point, dish.category)
+    await ack(callback, f"Добавлено: {label}" if label else "В корзине уже слишком много позиций")
 
 
 def clean_name(text: str | None) -> str:
@@ -130,19 +172,25 @@ def clean_name(text: str | None) -> str:
 
 
 def order_summary(point: Point, cart: dict, name: str, minutes: int) -> str:
-    ready_time = (point.now() + timedelta(minutes=minutes)).strftime("%H:%M")
     return (
         f"Проверьте заказ:\n\n"
         f"{format_cart_text(point.menu, cart)}\n\n"
         f"Имя: {name}\n"
-        f"Приедете через: {minutes} мин. (в {ready_time})\n\n"
+        f"Приедете через: {minutes} мин. (в {pickup_clock(point, minutes)})\n"
+        f"Оплата при получении.\n\n"
         f"Всё верно?"
     )
 
 
-async def ask_minutes(send, state: FSMContext) -> None:
+def minutes_prompt(point: Point) -> str:
+    limit, closing = allowed_minutes(point)
+    note = f" Мы закрываемся в {closing}." if closing else ""
+    return f"Через сколько минут вы будете?{note} Введите число от {MIN_MINUTES} до {limit} (например, 15):"
+
+
+async def ask_minutes(send, state: FSMContext, point: Point) -> None:
     await state.set_state(OrderStates.waiting_minutes)
-    await send(f"Через сколько минут вы будете? Введите число от {MIN_MINUTES} до {MAX_MINUTES} (например, 15):")
+    await send(minutes_prompt(point))
 
 
 # --- Старт ---
@@ -150,8 +198,10 @@ async def ask_minutes(send, state: FSMContext) -> None:
 
 async def cmd_start(message: Message, state: FSMContext, point: Point) -> None:
     await state.clear()
+    closed = closed_text(point)
+    note = f"\n\n⏰ {closed} Меню можно посмотреть уже сейчас." if closed else ""
     await message.answer(
-        f"Привет! Это бот для предварительного заказа в «{point.name}» 🌯\n\nВыберите категорию:",
+        f"Привет! Это бот для предварительного заказа в «{point.name}» 🌯{note}\n\nВыберите категорию:",
         reply_markup=categories_keyboard(point.menu),
     )
 
@@ -204,13 +254,11 @@ async def show_categories(callback: CallbackQuery, state: FSMContext, point: Poi
 
 async def show_category_items(callback: CallbackQuery, state: FSMContext, point: Point) -> None:
     category_id = callback.data.split(":", 1)[1]
-    category = point.menu.categories.get(category_id)
-    if category is None:
+    if category_id not in point.menu.categories:
         await show_menu_changed(callback, state, point)
         return
     await state.update_data(building=None)
-    cart = await get_cart(state, point)
-    await show(callback, category.title, dishes_keyboard(point.menu, category_id, cart))
+    await show_dishes(callback, state, point, category_id)
     await ack(callback)
 
 
@@ -220,10 +268,14 @@ async def show_dish(callback: CallbackQuery, state: FSMContext, point: Point) ->
     if dish is None:
         await show_menu_changed(callback, state, point)
         return
+    stopped = await point.db.stopped_items()
+    if dish_is_stopped(dish, stopped):
+        await ack(callback, OUT_OF_STOCK, show_alert=True)
+        return
     if len(dish.sizes) == 1:
         await finish_selection(callback, state, point, dish.id, 0)
         return
-    await show(callback, f"{dish.name} — выберите размер:", sizes_keyboard(dish))
+    await show(callback, f"{dish.name} — выберите размер:", sizes_keyboard(dish, stopped))
     await ack(callback)
 
 
@@ -231,6 +283,10 @@ async def choose_size(callback: CallbackQuery, state: FSMContext, point: Point) 
     numbers = callback_ints(callback, 2)
     if not numbers or not valid_position(point, *numbers):
         await show_menu_changed(callback, state, point)
+        return
+    dish = point.menu.dishes[numbers[0]]
+    if size_is_stopped(dish, numbers[1], await point.db.stopped_items()):
+        await ack(callback, OUT_OF_STOCK, show_alert=True)
         return
     await finish_selection(callback, state, point, *numbers)
 
@@ -245,6 +301,7 @@ async def toggle_extra(callback: CallbackQuery, state: FSMContext, point: Point)
         return
     dish_id, size_index, extra_id = numbers
 
+    stopped = await point.db.stopped_items()
     data = await state.get_data()
     building = data.get("building") or {}
     # Клиент мог вернуться к старому экрану другого блюда: начинаем набор заново.
@@ -253,11 +310,14 @@ async def toggle_extra(callback: CallbackQuery, state: FSMContext, point: Point)
     extras = building["extras"]
     if extra_id in extras:
         extras.remove(extra_id)
+    elif extra_item(extra_id) in stopped:
+        await ack(callback, OUT_OF_STOCK, show_alert=True)
+        return
     else:
         extras.append(extra_id)
     await state.update_data(building=building)
 
-    await show_keyboard(callback, extras_keyboard(point.menu, dish_id, size_index, extras))
+    await show_keyboard(callback, extras_keyboard(point.menu, dish_id, size_index, extras, stopped))
     await ack(callback)
 
 
@@ -275,17 +335,16 @@ async def finish_extras(callback: CallbackQuery, state: FSMContext, point: Point
     label = await add_cart_line(state, point, dish_id, size_index, extras)
     await state.update_data(building=None)
 
-    cart = await get_cart(state, point)
-    category = point.menu.categories[point.menu.dishes[dish_id].category]
-    await show(callback, category.title, dishes_keyboard(point.menu, category.id, cart))
-    await ack(callback, f"Добавлено: {label}")
+    await show_dishes(callback, state, point, point.menu.dishes[dish_id].category)
+    await ack(callback, f"Добавлено: {label}" if label else "В корзине уже слишком много позиций")
 
 
 # --- Корзина ---
 
 
-async def show_cart_screen(callback: CallbackQuery, point: Point, cart: dict) -> None:
-    await show(callback, format_cart_text(point.menu, cart), cart_keyboard(point.menu, cart))
+async def show_cart_screen(callback: CallbackQuery, point: Point, cart: dict, note: str | None = None) -> None:
+    text = format_cart_text(point.menu, cart)
+    await show(callback, f"{note}\n\n{text}" if note else text, cart_keyboard(point.menu, cart))
     await ack(callback)
 
 
@@ -297,7 +356,7 @@ async def inc_item(callback: CallbackQuery, state: FSMContext, point: Point) -> 
     key = callback.data.split(":", 1)[1]
     cart = await get_cart(state, point)
     # Только то, что уже в корзине: старая кнопка не должна добавлять новые позиции.
-    if key in cart:
+    if key in cart and cart[key] < MAX_LINE_QTY:
         cart[key] += 1
         await state.update_data(cart=cart)
     await show_cart_screen(callback, point, cart)
@@ -335,8 +394,18 @@ async def checkout(callback: CallbackQuery, state: FSMContext, point: Point) -> 
     if not cart:
         await ack(callback, "Корзина пуста", show_alert=True)
         return
-    await state.set_state(OrderStates.waiting_name)
 
+    cart, gone = await drop_unavailable(state, point, cart)
+    if gone:
+        await show_cart_screen(callback, point, cart, gone_text(gone))
+        return
+    # Все причины отказа показываем сразу, а не после ввода имени и времени.
+    problem = closed_text(point) or await order_barrier(point, callback.from_user.id, cart_total(point.menu, cart))
+    if problem:
+        await show_cart_screen(callback, point, cart, problem)
+        return
+
+    await state.set_state(OrderStates.waiting_name)
     saved_name = await point.db.get_saved_name(callback.from_user.id)
     if saved_name:
         await show(
@@ -359,7 +428,7 @@ async def use_saved_name(callback: CallbackQuery, state: FSMContext, point: Poin
     async def send(text: str) -> None:
         await show(callback, text)
 
-    await ask_minutes(send, state)
+    await ask_minutes(send, state, point)
     await ack(callback)
 
 
@@ -373,14 +442,22 @@ async def process_name(message: Message, state: FSMContext, point: Point) -> Non
         return
     await point.db.save_customer_name(message.from_user.id, name)
     await state.update_data(customer_name=name)
-    await ask_minutes(message.answer, state)
+    await ask_minutes(message.answer, state, point)
 
 
 async def process_minutes(message: Message, state: FSMContext, point: Point) -> None:
+    closed = closed_text(point)
+    if closed:
+        await state.set_state(None)
+        await message.answer(f"{closed} Корзина сохранится, оформить заказ можно будет в рабочее время.")
+        return
+
     text = (message.text or "").strip()
+    limit, closing = allowed_minutes(point)
     # Только обычные цифры и не больше трёх: иначе огромное число ломало расчёт времени.
-    if not re.fullmatch(r"[0-9]{1,3}", text) or not MIN_MINUTES <= int(text) <= MAX_MINUTES:
-        await message.answer(f"Нужно вписать число минут от {MIN_MINUTES} до {MAX_MINUTES} — например, 15 ⏱️")
+    if not re.fullmatch(r"[0-9]{1,3}", text) or not MIN_MINUTES <= int(text) <= limit:
+        note = f" Мы закрываемся в {closing}." if closing else ""
+        await message.answer(f"Нужно вписать число минут от {MIN_MINUTES} до {limit} — например, 15 ⏱️{note}")
         return
 
     minutes = int(text)
@@ -413,6 +490,17 @@ async def resend_summary(callback: CallbackQuery, state: FSMContext, point: Poin
     )
 
 
+async def customer_label(point: Point, user_id: int) -> str:
+    """Подсказка персоналу: можно ли этому клиенту доверять большой заказ."""
+    summary = await point.db.customer_summary(user_id)
+    if not summary["completed"] and not summary["no_shows"]:
+        return "🆕 Новый клиент"
+    label = f"Заказов раньше: {summary['completed']}"
+    if summary["no_shows"]:
+        label += f", ⚠️ неявок: {summary['no_shows']}"
+    return label
+
+
 async def confirm_order(callback: CallbackQuery, state: FSMContext, bot: Bot, point: Point) -> None:
     # Отвечаем сразу, чтобы кнопка не крутилась, пока заказ уходит персоналу.
     await ack(callback)
@@ -421,10 +509,24 @@ async def confirm_order(callback: CallbackQuery, state: FSMContext, bot: Bot, po
     name, minutes = data.get("customer_name"), data.get("minutes")
     if not cart or not name or not minutes:
         await state.set_state(None)
-        await show(callback, "Корзина оказалась пустой. Выберите, пожалуйста, блюда заново:",
-                   categories_keyboard(point.menu, cart))
+        await show(
+            callback,
+            "Корзина оказалась пустой. Выберите, пожалуйста, блюда заново:",
+            categories_keyboard(point.menu, cart),
+        )
         return
 
+    cart, gone = await drop_unavailable(state, point, cart)
+    if gone and not cart:
+        await state.set_state(None)
+        await show(callback, f"{gone_text(gone)}\n\nВыберите, пожалуйста, что-нибудь другое:",
+                   categories_keyboard(point.menu, cart))
+        return
+    if gone:
+        await resend_summary(callback, state, point, gone_text(gone))
+        return
+
+    user = callback.from_user
     total = cart_total(point.menu, cart)
     # Клиент должен подтверждать именно ту сумму, которую видит на экране.
     if total != data.get("confirm_total"):
@@ -435,7 +537,19 @@ async def confirm_order(callback: CallbackQuery, state: FSMContext, bot: Bot, po
         await resend_summary(callback, state, point, "Этот экран устарел, проверьте заказ ещё раз.")
         return
 
-    user = callback.from_user
+    # Пока клиент оформлял, точка могла закрыться, а его могли заблокировать.
+    problem = closed_text(point) or await order_barrier(point, user.id, total)
+    if problem:
+        await state.set_state(None)
+        await show(callback, f"{problem}\n\n{format_cart_text(point.menu, cart)}", cart_keyboard(point.menu, cart))
+        return
+    limit, _ = allowed_minutes(point)
+    if minutes > limit:
+        await state.set_state(OrderStates.waiting_minutes)
+        await show(callback, f"К этому времени мы уже закроемся. {minutes_prompt(point)}")
+        return
+
+    now = point.timestamp()
     order_id = await point.db.create_order(
         user_id=user.id,
         username=user.username,
@@ -443,19 +557,15 @@ async def confirm_order(callback: CallbackQuery, state: FSMContext, bot: Bot, po
         items=cart_snapshot(point.menu, cart),
         total=total,
         minutes=minutes,
+        customer_label=await customer_label(point, user.id),
+        now=now,
     )
-    staff_text = (
-        f"Новый заказ №{order_id}!\n\n"
-        f"Клиент: {name} (@{user.username or 'без username'})\n"
-        f"Состав: {items_summary_text(point.menu, cart)}\n"
-        f"Сумма: {format_price(total)}\n"
-        f"Приедет через: {minutes} мин."
-    )
+    order = await point.db.get_order(order_id)
     try:
-        await point.send_to_staff(bot, staff_text)
+        sent = await point.send_to_staff(bot, order_text(point, order), reply_markup=staff_keyboard(point, order))
     except DeliveryError as error:
         # Главное: клиент не должен думать, что заказ принят, если его никто не видел.
-        await point.db.set_order_status(order_id, "undelivered")
+        await point.db.transition(order_id, (SENDING,), UNDELIVERED, now, note=str(error)[:200])
         point.log.error("Заказ %s не доставлен в чат сотрудников: %s", order_id, error)
         point.alerts.notify(
             f"🔴 {point.name} ({point.slug}): заказ №{order_id} не дошёл до чата сотрудников: {error}",
@@ -469,18 +579,21 @@ async def confirm_order(callback: CallbackQuery, state: FSMContext, bot: Bot, po
         )
         return
 
-    ready_time = (point.now() + timedelta(minutes=minutes)).strftime("%H:%M")
-    text = (
-        f"Спасибо за заказ, ваш заказ принят! Ждём вас через {minutes} мин. (в {ready_time}) 🙌\n\n"
-        f"{format_cart_text(point.menu, cart, header='Ваш заказ:')}\n\n"
-        f"Чтобы сделать новый заказ, жми /start"
-    )
+    copy = to_manager(order, order_text(point, order, header="📋 Копия заказа"), silent=True, kind="manager_copy")
+    await point.db.mark_delivered(order_id, sent.message_id, [copy], now)
     # Сначала очищаем корзину: заказ уже передан, и повторное нажатие не должно создать второй.
     await state.clear()
+    text = (
+        f"Заказ №{order_id} отправлен в «{point.name}» 🙌\n"
+        f"Сумма: {format_price(total)}, оплата при получении.\n\n"
+        f"Как только точка подтвердит заказ, я напишу, к какому времени он будет готов.\n\n"
+        f"Чтобы сделать новый заказ, жми /start"
+    )
     try:
-        await show(callback, text)
+        await show(callback, text, client_cancel_keyboard(order_id))
     except Exception as error:  # noqa: BLE001 - заказ уже у персонала, «попробуйте ещё раз» здесь было бы неверно
         point.log.warning("Заказ %s передан, но клиент не получил подтверждение: %s", order_id, error)
+    await flush_outbox(point, bot)
 
 
 async def cancel_order(callback: CallbackQuery, state: FSMContext, point: Point) -> None:
@@ -490,6 +603,40 @@ async def cancel_order(callback: CallbackQuery, state: FSMContext, point: Point)
     await state.update_data(cart=cart)
     await show(callback, "Оформление отменено. Корзина сохранена:", cart_keyboard(point.menu, cart))
     await ack(callback)
+
+
+async def client_cancels_order(callback: CallbackQuery, bot: Bot, point: Point) -> None:
+    """Клиент отменяет уже отправленный заказ. Так честный клиент не становится неявкой."""
+    parts = callback.data.split(":")
+    order = await point.db.get_order(int(parts[2])) if len(parts) == 3 and parts[2].isdecimal() else None
+    # Заказ можно отменить только свой: номер в кнопке подделать нельзя, но проверять надо.
+    if order is None or order["user_id"] != callback.from_user.id:
+        await ack(callback, "Этот заказ уже нельзя отменить", show_alert=True)
+        return
+    if order["status"] == READY:
+        await ack(callback, "Заказ уже готов, отменить его нельзя. Ждём вас!", show_alert=True)
+        return
+
+    order_id = order["id"]
+    done = await point.db.transition(
+        order_id,
+        (SENDING, NEW, ACCEPTED),
+        CANCELLED,
+        point.timestamp(),
+        actor_id=callback.from_user.id,
+        actor_name=order["customer_name"],
+        messages=[
+            to_staff(order, f"🙅 Клиент отменил заказ №{order_id}. Готовить не нужно."),
+            to_manager(order, f"🙅 Клиент отменил заказ №{order_id}"),
+        ],
+    )
+    if not done:
+        await ack(callback, "Этот заказ уже нельзя отменить", show_alert=True)
+        return
+    await ack(callback)
+    await show(callback, f"Заказ №{order_id} отменён. Спасибо, что предупредили!\n\nНовый заказ: /start")
+    await refresh_staff_message(point, bot, order_id)
+    await flush_outbox(point, bot)
 
 
 # --- Всё остальное: бот не должен молчать ---
@@ -537,5 +684,6 @@ def build_client_router() -> Router:
     router.callback_query.register(use_saved_name, F.data == "use_saved_name", OrderStates.waiting_name)
     router.callback_query.register(confirm_order, F.data == "confirm", OrderStates.confirm)
     router.callback_query.register(cancel_order, F.data == "cancel_order")
+    router.callback_query.register(client_cancels_order, F.data.startswith("co:c:"))
     router.callback_query.register(fallback_callback)
     return router

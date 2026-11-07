@@ -3,17 +3,23 @@
     python -m app              запустить всех ботов
     python -m app check        проверить настройки всех точек (можно на работающей системе)
     python -m app chats ТОЧКА  показать чаты, куда добавлен бот точки, с их id
+    python -m app stats ТОЧКА [ДНЕЙ]  статистика точки (по умолчанию за 7 дней)
+    python -m app backup [--send]     резервная копия; --send также присылает базы служебным ботом
 """
 
 import asyncio
 import sys
 import tomllib
+from datetime import datetime
 
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 
-from app.config import TOKEN_RE, base_dir, load_points, load_settings
+from app.backup import make_backup, send_backup
+from app.config import TOKEN_RE, base_dir, config_warnings, load_points, load_settings
+from app.db import Database
 from app.logs import mask_tokens, setup_logging
 from app.runner import run_all
+from app.stats import last_days_report
 from app.telegram import make_bot
 
 
@@ -65,10 +71,22 @@ async def command_check() -> int:
         print(f"  {config.slug} — «{config.name}», блюд в меню: {len(config.menu.dishes)}")
         problem = await check_online(config.token, config.staff_chat_id)
         if problem:
-            print(f"    ❌ {problem}\n       Бот добавлен в эту группу? id группы указан вместе с минусом?")
+            print(f"    ❌ чат сотрудников: {problem}\n       Бот добавлен в эту группу? id указан вместе с минусом?")
             problems += 1
         else:
-            print("    ✅ всё в порядке")
+            print("    ✅ чат сотрудников в порядке")
+        problem = await check_online(config.token, config.manager_chat_id)
+        if problem:
+            print(
+                f"    ❌ чат менеджера: {problem}\n"
+                f"       Если это группа, добавь в неё бота. Если это личная переписка, менеджер должен нажать /start."
+            )
+            problems += 1
+        else:
+            print("    ✅ чат менеджера в порядке")
+
+    for warning in config_warnings(configs):
+        print(f"\n  ⚠️ {warning}")
 
     print(f"\nПроблем: {problems}" if problems else "\nВсё в порядке, можно перезапускать.")
     return 1 if problems else 0
@@ -120,6 +138,44 @@ async def command_chats(slug: str) -> int:
     return 0
 
 
+async def command_stats(slug: str, days: int) -> int:
+    home = base_dir()
+    configs, errors = load_points(home / "points")
+    config = next((item for item in configs if item.slug == slug), None)
+    if config is None:
+        print(errors.get(slug, f"Нет такой работающей точки: {slug}"))
+        return 1
+    db = Database(home / "data" / f"{slug}.db")
+    await db.open()
+    try:
+        orders = await db.list_orders()
+    finally:
+        await db.close()
+    now = datetime.now(config.timezone)
+    print(last_days_report(config.name, orders, now, days))
+    return 0
+
+
+async def command_backup(send: bool) -> int:
+    home = base_dir()
+    folder, problems = make_backup(home)
+    print(f"Резервная копия: {folder}")
+    for problem in problems:
+        print(f"❌ {problem}")
+    if send:
+        settings, error = load_settings(home / "settings.toml")
+        if error:
+            print(f"Не отправлено: {error}")
+            return 1
+        sent_problem = await send_backup(settings, folder)
+        if sent_problem:
+            print(f"❌ Не отправлено: {sent_problem}")
+            problems.append(sent_problem)
+        else:
+            print("Базы отправлены служебным ботом.")
+    return 1 if problems else 0
+
+
 def main() -> int:
     arguments = sys.argv[1:]
     if not arguments:
@@ -129,6 +185,12 @@ def main() -> int:
         return asyncio.run(command_check())
     if len(arguments) == 2 and arguments[0] == "chats":
         return asyncio.run(command_chats(arguments[1]))
+    if arguments[:1] == ["stats"] and len(arguments) in (2, 3):
+        days = arguments[2] if len(arguments) == 3 else "7"
+        if days.isdecimal() and int(days) >= 1:
+            return asyncio.run(command_stats(arguments[1], int(days)))
+    if arguments in (["backup"], ["backup", "--send"]):
+        return asyncio.run(command_backup("--send" in arguments))
     print(__doc__)
     return 2
 

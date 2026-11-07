@@ -7,19 +7,24 @@ from zoneinfo import ZoneInfo
 
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
-from aiogram.methods import EditMessageText, GetMe, GetUpdates, SendMessage
+from aiogram.methods import AnswerCallbackQuery, EditMessageReplyMarkup, EditMessageText, GetMe, GetUpdates, SendMessage
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
 from app.alerts import Alerts
-from app.config import PointConfig, Settings
+from app.config import Limits, PointConfig, Settings, Timers
 from app.db import Database
+from app.hours import parse_schedule
 from app.menu import parse_menu
 from app.point import Point
+from app.maintenance import run_maintenance
 from app.runner import build_dispatcher
 
 CLIENT_ID = 777
 STAFF_A = -1001
 STAFF_B = -1002
+MANAGER_A = -2001
+MANAGER_B = -2002
+ALL_DAY = {"default": "00:00-24:00"}
 
 
 def token(number: int) -> str:
@@ -91,20 +96,48 @@ class FakeSession(BaseSession):
 
     def screens(self) -> list[str]:
         """Всё, что видел клиент: новые сообщения и исправленные экраны."""
-        result = []
-        for m in self.requests:
-            if isinstance(m, EditMessageText) or (isinstance(m, SendMessage) and m.chat_id == CLIENT_ID):
-                result.append(m.text)
-        return result
+        return self.texts_in(CLIENT_ID)
+
+    def texts_in(self, chat_id: int) -> list[str]:
+        """Всё, что появлялось в этом чате: новые сообщения и правки."""
+        return [m.text for m in self.requests if isinstance(m, (SendMessage, EditMessageText)) and m.chat_id == chat_id]
+
+    def last_in(self, chat_id: int) -> str:
+        return self.texts_in(chat_id)[-1]
+
+    def last_keyboard(self, chat_id: int) -> list[str]:
+        """Данные кнопок последнего сообщения или правки в этом чате."""
+        for m in reversed(self.requests):
+            if isinstance(m, (SendMessage, EditMessageText, EditMessageReplyMarkup)) and m.chat_id == chat_id:
+                if m.reply_markup is None:
+                    return []
+                return [button.callback_data for row in m.reply_markup.inline_keyboard for button in row]
+        return []
+
+    def buttons_text(self, chat_id: int) -> list[str]:
+        for m in reversed(self.requests):
+            if isinstance(m, (SendMessage, EditMessageText, EditMessageReplyMarkup)) and m.chat_id == chat_id:
+                if m.reply_markup is None:
+                    return []
+                return [button.text for row in m.reply_markup.inline_keyboard for button in row]
+        return []
+
+    def answers(self) -> list[str]:
+        """Всплывающие ответы на нажатия кнопок."""
+        return [m.text for m in self.requests if isinstance(m, AnswerCallbackQuery) and m.text]
 
     def last_screen(self) -> str:
         return self.screens()[-1]
 
 
-def make_config(slug="a", number=1, staff=STAFF_A, name="Точка А", menu=MENU_A, tz="Europe/Minsk") -> PointConfig:
+def make_config(
+    slug="a", number=1, staff=STAFF_A, name="Точка А", menu=MENU_A, tz="Europe/Minsk",
+    manager=MANAGER_A, hours=ALL_DAY, limits=Limits(), timers=Timers(),
+) -> PointConfig:
     return PointConfig(
-        slug=slug, name=name, token=token(number), staff_chat_id=staff,
-        timezone=ZoneInfo(tz), menu=parse_menu(menu),
+        slug=slug, name=name, token=token(number), staff_chat_id=staff, manager_chat_id=manager,
+        timezone=ZoneInfo(tz), menu=parse_menu(menu), schedule=parse_schedule(hours),
+        limits=limits, timers=timers,
     )
 
 
@@ -123,6 +156,17 @@ class Harness:
         self.bot = Bot(token=config.token, session=self.session)
         self.dispatcher = None
         self._update_id = 0
+
+    def freeze_time(self, moment: float | None = None) -> None:
+        """Останавливает часы точки, дальше их двигает advance."""
+        self._now = moment if moment is not None else time.time()
+        self.point.clock = lambda: self._now
+
+    def advance(self, minutes: float = 0, hours: float = 0, days: float = 0) -> None:
+        self._now += minutes * 60 + hours * 3600 + days * 86400
+
+    async def maintenance(self) -> None:
+        await run_maintenance(self.point, self.bot)
 
     async def start(self) -> "Harness":
         await self.point.db.open()
@@ -149,22 +193,35 @@ class Harness:
         update = Update(update_id=self._next_id(), message=self._message(text, chat_id, chat_type, user_id=user_id))
         await self.dispatcher.feed_update(self.bot, update)
 
-    async def tap(self, data, age=0, chat_id=CLIENT_ID, chat_type="private") -> None:
-        update = self.tap_update(data, age, chat_id, chat_type)
+    async def tap(self, data, age=0, chat_id=CLIENT_ID, chat_type="private", user_id=CLIENT_ID, name="Клиент") -> None:
+        update = self.tap_update(data, age, chat_id, chat_type, user_id, name)
         await self.dispatcher.feed_update(self.bot, update)
 
-    def tap_update(self, data, age=0, chat_id=CLIENT_ID, chat_type="private") -> Update:
+    def tap_update(self, data, age=0, chat_id=CLIENT_ID, chat_type="private", user_id=CLIENT_ID, name="Клиент") -> Update:
         uid = self._next_id()
         return Update(
             update_id=uid,
             callback_query=CallbackQuery(
                 id=str(uid),
-                from_user=User(id=CLIENT_ID, is_bot=False, first_name="Клиент", username="client"),
+                from_user=User(id=user_id, is_bot=False, first_name=name, username="client"),
                 chat_instance="1",
                 data=data,
                 message=self._message("экран", chat_id, chat_type, age),
             ),
         )
+
+    async def staff_tap(self, data, name="Петя") -> None:
+        """Нажатие сотрудника в чате сотрудников."""
+        await self.tap(data, chat_id=self.point.config.staff_chat_id, chat_type="supergroup", user_id=500, name=name)
+
+    async def manager_text(self, text) -> None:
+        await self.text(text, chat_id=self.point.config.manager_chat_id, chat_type="supergroup", user_id=600)
+
+    async def place_order(self, name="Иван", minutes="15") -> dict:
+        """Полный заказ от клиента до чата сотрудников. Возвращает заказ из базы."""
+        await self.fill_cart_and_reach_confirm(name=name, minutes=minutes)
+        await self.tap("confirm")
+        return (await self.point.db.list_orders())[-1]
 
     async def fill_cart_and_reach_confirm(self, name="Иван", minutes="15") -> None:
         """Проходит весь сценарий до экрана подтверждения."""

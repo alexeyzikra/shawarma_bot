@@ -1,0 +1,10 @@
+# Резервная копия каждую ночь в 4 часа. Если компьютер был выключен, сделает при включении.
+[Unit]
+Description=Ночная резервная копия ботов предзаказа
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

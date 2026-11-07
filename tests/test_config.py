@@ -1,12 +1,13 @@
 """Настройки: ошибка в одной точке не должна мешать остальным."""
 
+import re
 import shutil
 from pathlib import Path
 
 import pytest
 
 from app.cart import cart_total, clean_cart, format_price, make_cart_key
-from app.config import load_points, load_settings
+from app.config import config_warnings, load_points, load_settings
 from app.menu import ConfigError, load_menu, parse_menu
 from tests.helpers import MENU_A, token
 
@@ -17,7 +18,9 @@ def write_point(points: Path, slug: str, number: int = 1, staff: int = -100, ext
     directory = points / slug
     directory.mkdir(parents=True)
     (directory / "point.toml").write_text(
-        f'name = "Точка {slug}"\ntoken = "{token(number)}"\nstaff_chat_id = {staff}\n{extra}\n', encoding="utf-8"
+        f'name = "Точка {slug}"\ntoken = "{token(number)}"\nstaff_chat_id = {staff}\n'
+        f'manager_chat_id = {staff - 1000}\n{extra}\n[hours]\ndefault = "10:00-22:00"\n',
+        encoding="utf-8",
     )
     if menu is None:
         shutil.copy(EXAMPLES / "test_cafe" / "menu.toml", directory / "menu.toml")
@@ -38,10 +41,13 @@ def test_good_points_load(tmp_path):
     "broken_toml, expected",
     [
         ('name = "x"\ntoken = "ВСТАВЬ"\nstaff_chat_id = -5\n', "токен"),
-        (f'name = "x"\ntoken = "{token(5)}"\nstaff_chat_id = 0\n', "staff_chat_id"),
+        (f'name = "x"\ntoken = "{token(5)}"\nstaff_chat_id = 0\nmanager_chat_id = -9\n', "staff_chat_id"),
+        (f'name = "x"\ntoken = "{token(5)}"\nstaff_chat_id = -5\n', "manager_chat_id"),
+        (f'name = "x"\ntoken = "{token(5)}"\nstaff_chat_id = -5\nmanager_chat_id = -5\n', "отличаться"),
+        (f'name = "x"\ntoken = "{token(5)}"\nstaff_chat_id = -5\nmanager_chat_id = -9\n', "[hours]"),
         (f'token = "{token(5)}"\nstaff_chat_id = -5\n', "name"),
         (f'name = "x"\ntoken = "{token(5)}"\nstaf_chat_id = -5\n', "неизвестные поля"),
-        (f'name = "x"\ntoken = "{token(5)}"\nstaff_chat_id = -5\ntimezone = "Mars/Base"\n', "часовой пояс"),
+        (f'name = "x"\ntoken = "{token(5)}"\nstaff_chat_id = -5\nmanager_chat_id = -9\ntimezone = "Mars/Base"\n', "часовой пояс"),
         ('name = "незакрытая кавычка\n', "синтаксисе"),
     ],
 )
@@ -96,6 +102,71 @@ def test_settings_problems_do_not_stop_the_program(tmp_path):
 
     path.write_text('alert_bot_token = "плохой"\ndev_chat_id = 5\n', encoding="utf-8")
     assert load_settings(path)[1] is not None
+
+
+def test_limits_and_timers_from_file(tmp_path):
+    write_point(tmp_path, "one", 1, -1)
+    path = tmp_path / "one" / "point.toml"
+    path.write_text(
+        path.read_text(encoding="utf-8")
+        + '\n[limits]\nfirst_order_max = 40.5\nblock_days = 7\n[timers]\nremind_after_minutes = [2]\nauto_cancel_minutes = 5\n',
+        encoding="utf-8",
+    )
+    points, errors = load_points(tmp_path)
+    assert errors == {}
+    assert points[0].limits.first_order_max == 4050 and points[0].limits.order_max == 15000
+    assert points[0].limits.block_days == 7
+    assert points[0].timers.remind_after == (2,) and points[0].timers.auto_cancel_after == 5
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "[limits]\nmistake = 1",
+        "[limits]\nfirst_order_max = 0",
+        "[limits]\nfirst_order_max = 200",  # больше обычного лимита
+        "[limits]\nno_show_limit = 0",
+        '[limits]\nblock_days = "много"',
+        "[timers]\nmistake = 1",
+        "[timers]\nremind_after_minutes = [20]",  # позже автоотмены
+        "[timers]\nremind_after_minutes = [6, 3]",
+        "[timers]\nauto_cancel_minutes = 0",
+    ],
+)
+def test_bad_limits_and_timers_stop_only_this_point(tmp_path, section):
+    write_point(tmp_path, "good", 1, -1)
+    write_point(tmp_path, "zbad", 2, -2)
+    path = tmp_path / "zbad" / "point.toml"
+    path.write_text(path.read_text(encoding="utf-8") + "\n" + section + "\n", encoding="utf-8")
+    points, errors = load_points(tmp_path)
+    assert [p.slug for p in points] == ["good"] and "zbad" in errors
+
+
+def test_warnings_about_possible_copy_paste(tmp_path):
+    write_point(tmp_path, "one", 1, -1)
+    write_point(tmp_path, "two", 2, -2)
+    assert config_warnings(load_points(tmp_path)[0]) == []
+    path = tmp_path / "two" / "point.toml"
+    text = path.read_text(encoding="utf-8").replace("manager_chat_id = -1002", "manager_chat_id = -1001")
+    path.write_text(text, encoding="utf-8")
+    assert any("один manager_chat_id" in warning for warning in config_warnings(load_points(tmp_path)[0]))
+    path.write_text(text.replace("manager_chat_id = -1001", "manager_chat_id = -1"), encoding="utf-8")
+    assert any("чат сотрудников точки one" in warning for warning in config_warnings(load_points(tmp_path)[0]))
+
+
+def test_examples_become_valid_after_filling_in(tmp_path):
+    """Шаблоны из examples/ должны работать: с них начинается каждая новая точка."""
+    for number, name in enumerate(("shaurma_primer", "test_cafe"), start=1):
+        target = tmp_path / name
+        shutil.copytree(EXAMPLES / name, target)
+        text = (target / "point.toml").read_text(encoding="utf-8")
+        text = re.sub(r'^token = ".*?"', f'token = "{token(number)}"', text, flags=re.M)
+        text = re.sub(r"^staff_chat_id = 0", f"staff_chat_id = -{number}", text, flags=re.M)
+        text = re.sub(r"^manager_chat_id = 0", f"manager_chat_id = -{number + 10}", text, flags=re.M)
+        (target / "point.toml").write_text(text, encoding="utf-8")
+    points, errors = load_points(tmp_path)
+    assert errors == {} and len(points) == 2
+    assert points[0].limits.max_active_orders == 2  # значения по умолчанию из согласованных правил
 
 
 # --- Меню ---

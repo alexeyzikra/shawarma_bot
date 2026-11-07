@@ -151,7 +151,7 @@ def parse_menu(raw: dict) -> Menu:
 def _check_telegram_limits(menu: Menu) -> None:
     """Ловим при запуске то, что иначе сломалось бы у клиента в момент заказа."""
     for category in menu.categories.values():
-        if len(f"cat:{category.id}".encode()) > MAX_CALLBACK_BYTES:
+        if len(f"st:c:{category.id}".encode()) > MAX_CALLBACK_BYTES:
             raise ConfigError(f"категория «{category.id}»: слишком длинный id")
         if not menu.dishes_in(category.id):
             raise ConfigError(f"категория «{category.id}» пустая")

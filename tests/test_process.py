@@ -22,6 +22,7 @@ from tests.helpers import token
 ROOT = Path(__file__).resolve().parent.parent
 ALPHA, BETA, REVOKED, ALERT = token(1), token(2), token(3), token(4)
 STAFF_ALPHA, STAFF_BETA = -1001, -1002
+MANAGER_BETA = STAFF_BETA - 1000
 CLIENT = 777
 
 
@@ -62,13 +63,13 @@ class FakeTelegramServer:
             "text": text,
         }})
 
-    def push_tap(self, bot_token: str, data: str) -> None:
+    def push_tap(self, bot_token: str, data: str, chat_id: int = CLIENT, chat_type: str = "private") -> None:
         self.push(bot_token, {"callback_query": {
             "id": str(self.next_update), "chat_instance": "1", "data": data,
-            "from": {"id": CLIENT, "is_bot": False, "first_name": "Клиент", "username": "client"},
+            "from": {"id": CLIENT if chat_id == CLIENT else 500, "is_bot": False, "first_name": "Петя"},
             "message": {
                 "message_id": 1, "date": int(time.time()), "text": "экран",
-                "chat": {"id": CLIENT, "type": "private"},
+                "chat": {"id": chat_id, "type": chat_type},
             },
         }})
 
@@ -108,7 +109,7 @@ class FakeTelegramServer:
         if method == "getMe":
             bot_id = int(bot_token.split(":")[0])
             result = {"id": bot_id, "is_bot": True, "first_name": "bot", "username": f"bot{bot_id}"}
-        elif method in ("sendMessage", "editMessageText"):
+        elif method in ("sendMessage", "editMessageText", "sendDocument"):
             result = {
                 "message_id": len(self.calls), "date": int(time.time()),
                 "chat": {"id": int(params.get("chat_id", CLIENT)), "type": "private"},
@@ -131,7 +132,9 @@ def make_home(tmp_path: Path) -> Path:
         directory = points / slug
         directory.mkdir()
         (directory / "point.toml").write_text(
-            f'name = "{name}"\ntoken = "{bot_token}"\nstaff_chat_id = {staff}\n', encoding="utf-8"
+            f'name = "{name}"\ntoken = "{bot_token}"\nstaff_chat_id = {staff}\nmanager_chat_id = {staff - 1000}\n'
+            f'[hours]\ndefault = "00:00-24:00"\n',
+            encoding="utf-8",
         )
         shutil.copy(ROOT / "examples" / "test_cafe" / "menu.toml", directory / "menu.toml")
         return directory
@@ -220,7 +223,33 @@ def test_real_process_end_to_end(tmp_path):
             staff_message = server.sent(BETA, STAFF_BETA)[0]
             assert "Вася <3" in staff_message["text"]
             assert "parse_mode" not in staff_message
+            assert "o:a:1:15" in staff_message["reply_markup"]
             assert server.sent(ALPHA, STAFF_ALPHA) == []
+            await wait_for(lambda: server.sent(BETA, MANAGER_BETA), "копию заказа менеджеру")
+            assert "Копия заказа" in server.sent(BETA, MANAGER_BETA)[0]["text"]
+
+            # 4а. Весь путь заказа по настоящему HTTP: кнопки, ответы, очередь сообщений.
+            server.push_tap(BETA, "o:a:1:15", STAFF_BETA, "supergroup")
+            await wait_for(lambda: "принят!" in str(server.sent(BETA, CLIENT)), "сообщение клиенту о принятии")
+            accepted = next(p for p in server.sent(BETA, CLIENT) if "принят!" in p["text"])
+            assert "co:c:1" in accepted["reply_markup"]  # кнопка отмены из очереди сообщений дошла целой
+            await wait_for(lambda: len(server.sent(BETA, MANAGER_BETA)) == 2, "обновление менеджеру")
+            update = server.sent(BETA, MANAGER_BETA)[1]
+            assert "message_id" in update["reply_parameters"] and update["disable_notification"] in ("true", "True")
+            server.push_tap(BETA, "o:r:1", STAFF_BETA, "supergroup")
+            await wait_for(lambda: "можно забирать" in str(server.sent(BETA, CLIENT)), "сообщение о готовности")
+
+            # 4б. Стоп-лист и статистика в служебных чатах.
+            server.push_text(BETA, "/stop", STAFF_BETA, "supergroup")
+            await wait_for(lambda: "в стоп-листе" in str(server.sent(BETA, STAFF_BETA)), "экран стоп-листа")
+            server.push_tap(BETA, "st:d:2", STAFF_BETA, "supergroup")
+            await wait_for(lambda: "В стоп-лист: Лимонад" in str(server.sent(BETA, MANAGER_BETA)), "запись о стопе")
+            server.push_text(BETA, "/stats", MANAGER_BETA, "supergroup")
+            await wait_for(lambda: "Заказов через бота: 1" in str(server.sent(BETA, MANAGER_BETA)), "статистику")
+
+            # У каждого служебного чата своя подсказка команд.
+            scopes = [p.get("scope", "") for p in server.method_calls(BETA, "setMyCommands")]
+            assert any(str(STAFF_BETA) in scope for scope in scopes) and any(str(MANAGER_BETA) in scope for scope in scopes)
 
             # 5. Клиент Альфы на полпути. Обычная остановка завершается чисто.
             server.push_tap(ALPHA, "dish:2")
@@ -243,7 +272,7 @@ def test_real_process_end_to_end(tmp_path):
             server.push_tap(ALPHA, "confirm")
             await wait_for(lambda: server.sent(ALPHA, STAFF_ALPHA), "заказ в чате Альфы")
             assert "Маша" in server.sent(ALPHA, STAFF_ALPHA)[0]["text"]
-            await wait_for(lambda: "принят" in str(server.sent(ALPHA, None)), "подтверждение клиенту")
+            await wait_for(lambda: "отправлен" in str(server.sent(ALPHA, None)), "подтверждение клиенту")
             await asyncio.sleep(0.5)
             assert await app.stop() == 0
         finally:
@@ -254,7 +283,7 @@ def test_real_process_end_to_end(tmp_path):
 
         # 8. Данные лежат в разных файлах и не смешались.
         assert count_orders(home / "data" / "alpha.db") == [("Маша", 300, "new")]
-        assert count_orders(home / "data" / "beta.db") == [("Вася <3", 300, "new")]
+        assert count_orders(home / "data" / "beta.db") == [("Вася <3", 300, "ready")]
         assert not (home / "data" / "broken.db").exists()
 
         # 9. Токены не попали в журнал.
@@ -299,6 +328,14 @@ def test_check_and_chats_commands(tmp_path):
             server.push_text(BETA, "/start@bot", chat_id=-1007, chat_type="supergroup")
             result = await asyncio.to_thread(run_cli, home, server.url, "chats", "beta")
             assert result.returncode == 0 and "-1007" in result.stdout
+
+            # Статистика без запущенного бота и резервная копия с отправкой служебным ботом.
+            result = await asyncio.to_thread(run_cli, home, server.url, "stats", "beta", "30")
+            assert result.returncode == 0 and "Заказов через бота: 0" in result.stdout
+            result = await asyncio.to_thread(run_cli, home, server.url, "backup", "--send")
+            assert result.returncode == 0, result.stdout
+            assert server.method_calls(ALERT, "sendDocument")
+            assert ALPHA not in result.stdout
 
             # Неверный токен в файле: понятное сообщение, а не трассировка.
             (home / "points" / "beta" / "point.toml").write_text('token = "ВСТАВЬ"\n', encoding="utf-8")
