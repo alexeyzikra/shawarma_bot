@@ -1,0 +1,28 @@
+# Маленькое меню для проверки. Цены — в белорусских рублях.
+# id блюд и добавок не меняй и не используй повторно: на них ссылаются корзины клиентов.
+
+[[category]]
+id = "burgers"
+title = "🍔 Бургеры"
+extras = true  # к блюдам этой категории можно выбирать добавки
+
+[[category]]
+id = "drinks"
+title = "🥤 Напитки"
+
+[[dish]]
+id = 1
+category = "burgers"
+name = "Чизбургер"
+sizes = [{ label = "Малый", price = 8.50 }, { label = "Большой", price = 11.00 }]
+
+[[dish]]
+id = 2
+category = "drinks"
+name = "Лимонад"
+sizes = [{ label = "", price = 3.00 }]
+
+[[extra]]
+id = 1
+name = "Двойной сыр"
+price = 1.50

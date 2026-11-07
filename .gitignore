@@ -1,7 +1,15 @@
+# Секреты и данные: в git не попадают
 .env
+settings.toml
+points/
+data/
+backups/
 orders.db
+
+# Служебное
 __pycache__/
 *.pyc
+.pytest_cache/
 venv/
 .venv/
 .DS_Store
