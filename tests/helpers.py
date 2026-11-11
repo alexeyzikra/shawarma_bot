@@ -22,8 +22,6 @@ from app.runner import build_dispatcher
 CLIENT_ID = 777
 STAFF_A = -1001
 STAFF_B = -1002
-MANAGER_A = -2001
-MANAGER_B = -2002
 ALL_DAY = {"default": "00:00-24:00"}
 
 
@@ -132,10 +130,10 @@ class FakeSession(BaseSession):
 
 def make_config(
     slug="a", number=1, staff=STAFF_A, name="Точка А", menu=MENU_A, tz="Europe/Minsk",
-    manager=MANAGER_A, hours=ALL_DAY, limits=Limits(), timers=Timers(),
+    hours=ALL_DAY, limits=Limits(), timers=Timers(),
 ) -> PointConfig:
     return PointConfig(
-        slug=slug, name=name, token=token(number), staff_chat_id=staff, manager_chat_id=manager,
+        slug=slug, name=name, token=token(number), staff_chat_id=staff,
         timezone=ZoneInfo(tz), menu=parse_menu(menu), schedule=parse_schedule(hours),
         limits=limits, timers=timers,
     )
@@ -214,8 +212,8 @@ class Harness:
         """Нажатие сотрудника в чате сотрудников."""
         await self.tap(data, chat_id=self.point.config.staff_chat_id, chat_type="supergroup", user_id=500, name=name)
 
-    async def manager_text(self, text) -> None:
-        await self.text(text, chat_id=self.point.config.manager_chat_id, chat_type="supergroup", user_id=600)
+    async def staff_text(self, text) -> None:
+        await self.text(text, chat_id=self.point.config.staff_chat_id, chat_type="supergroup", user_id=500)
 
     async def place_order(self, name="Иван", minutes="15") -> dict:
         """Полный заказ от клиента до чата сотрудников. Возвращает заказ из базы."""

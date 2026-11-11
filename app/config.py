@@ -59,7 +59,6 @@ class PointConfig:
     name: str  # название для клиентов
     token: str
     staff_chat_id: int
-    manager_chat_id: int
     timezone: ZoneInfo
     menu: Menu
     schedule: Schedule
@@ -174,7 +173,7 @@ def _load_point(directory: Path) -> PointConfig | None:
     except tomllib.TOMLDecodeError as error:
         raise ConfigError(f"point.toml: ошибка в синтаксисе: {error}") from None
 
-    allowed = {"name", "token", "staff_chat_id", "manager_chat_id", "timezone", "enabled", "hours", "limits", "timers"}
+    allowed = {"name", "token", "staff_chat_id", "timezone", "enabled", "hours", "limits", "timers"}
     unknown = set(raw) - allowed
     if unknown:
         raise ConfigError(f"point.toml: неизвестные поля {sorted(unknown)} (опечатка?)")
@@ -191,10 +190,6 @@ def _load_point(directory: Path) -> PointConfig | None:
         raise ConfigError("point.toml: неверный токен (token), возьми его у @BotFather")
 
     staff_chat_id = _chat_id(raw, "staff_chat_id")
-    manager_chat_id = _chat_id(raw, "manager_chat_id")
-    if staff_chat_id == manager_chat_id:
-        # Менеджер проверяет персонал, поэтому копии заказов не должны лежать в их же чате.
-        raise ConfigError("point.toml: manager_chat_id должен отличаться от чата сотрудников")
 
     timezone_name = raw.get("timezone", DEFAULT_TIMEZONE)
     try:
@@ -207,7 +202,6 @@ def _load_point(directory: Path) -> PointConfig | None:
         name=name.strip(),
         token=token,
         staff_chat_id=staff_chat_id,
-        manager_chat_id=manager_chat_id,
         timezone=timezone,
         menu=load_menu(directory / "menu.toml"),
         schedule=parse_schedule(raw.get("hours")),
@@ -247,20 +241,3 @@ def load_points(points_dir: Path) -> tuple[list[PointConfig], dict[str, str]]:
         seen_chats[point.staff_chat_id] = point.slug
         points.append(point)
     return points, errors
-
-
-def config_warnings(points: list[PointConfig]) -> list[str]:
-    """Настройки, которые могут быть намеренными, но похожи на ошибку копирования."""
-    warnings = []
-    staff_chats = {point.staff_chat_id: point.slug for point in points}
-    managers: dict[int, list[str]] = {}
-    for point in points:
-        managers.setdefault(point.manager_chat_id, []).append(point.slug)
-        if point.manager_chat_id in staff_chats:
-            warnings.append(
-                f"{point.slug}: копии заказов уходят в чат сотрудников точки {staff_chats[point.manager_chat_id]}"
-            )
-    for chat_id, slugs in managers.items():
-        if len(slugs) > 1:
-            warnings.append(f"один manager_chat_id ({chat_id}) у точек {', '.join(slugs)}: это один владелец?")
-    return warnings

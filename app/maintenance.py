@@ -21,8 +21,9 @@ from app.orders import (
     arrival_at,
     refresh_staff_message,
 )
-from app.outbox import flush_outbox, to_client, to_manager, to_staff
-from app.point import Point
+from app.outbox import flush_outbox, to_client, to_staff
+from app.orders import order_text, staff_keyboard
+from app.point import REPOST_FLAG, Point
 from app.stats import week_start, weekly_report
 from app.stoplist import describe_stopped, stop_reminder_keyboard
 
@@ -55,6 +56,28 @@ async def fail_stuck_sending(point: Point, bot: Bot) -> None:
         )
 
 
+async def repost_after_migration(point: Point, bot: Bot) -> None:
+    """Группа стала супергруппой: кнопки под старыми сообщениями больше не работают.
+
+    Присылаем незакрытые заказы в новую группу со свежими кнопками. Флаг снимаем
+    только после успешной отправки, поэтому при сбое сети попытка повторится.
+    """
+    if await point.db.get_setting(REPOST_FLAG) != "1":
+        return
+    orders = await point.db.list_orders((NEW, ACCEPTED, READY))
+    if orders:
+        chat_id = await point.staff_chat_id()
+        await bot.send_message(
+            chat_id,
+            "ℹ️ Telegram обновил эту группу, и кнопки под старыми сообщениями перестали работать. "
+            "Незакрытые заказы — заново, со свежими кнопками:",
+        )
+        for order in orders:
+            sent = await bot.send_message(chat_id, order_text(point, order), reply_markup=staff_keyboard(point, order))
+            await point.db.set_staff_message(order["id"], sent.message_id)
+    await point.db.set_setting(REPOST_FLAG, "0")
+
+
 async def remind_and_expire(point: Point, bot: Bot) -> None:
     timers = point.config.timers
     now = point.timestamp()
@@ -69,7 +92,7 @@ async def remind_and_expire(point: Point, bot: Bot) -> None:
             await point.db.record_reminder(
                 order["id"],
                 len(due),
-                [to_staff(order, f"⏰ Заказ №{order['id']} ждёт ответа уже {waited} мин.! Клиент не знает, принят ли он.")],
+                [to_staff(order, f"⏰ Заказ №{order['id']} ждёт ответа уже {waited} мин. Клиент не знает, принят ли заказ!")],
                 now,
             )
 
@@ -87,7 +110,7 @@ async def _expire(point: Point, bot: Bot, order: dict, now: int) -> None:
                 f"😔 Точка не успела подтвердить заказ №{order['id']}, поэтому он отменён. "
                 f"Платить ничего не нужно. Можно оформить заново или заказать на месте.",
             ),
-            to_manager(order, f"⌛ Заказ №{order['id']} отменён автоматически: персонал не ответил за {minutes} мин."),
+            to_staff(order, f"⌛ Заказ №{order['id']} отменён автоматически: никто не ответил за {minutes} мин."),
         ],
     )
     if done:
@@ -133,13 +156,14 @@ async def send_weekly_report(point: Point, bot: Bot) -> None:
     if await point.db.get_setting("weekly_report_week") == week:
         return
     orders = await point.db.list_orders()
-    if orders:
+    # Точка, начавшая работу на этой неделе, не должна получать отчёт с нулями за прошлую.
+    if any(order["created_at"] < monday.timestamp() for order in orders):
         text = weekly_report(point.name, orders, monday)
-        await point.db.enqueue([to_manager(None, text)], point.timestamp())
+        await point.db.enqueue([to_staff(None, text)], point.timestamp())
     await point.db.set_setting("weekly_report_week", week)
 
 
-STEPS = (fail_stuck_sending, remind_and_expire, auto_close, morning_stop_reminder, send_weekly_report)
+STEPS = (repost_after_migration, fail_stuck_sending, remind_and_expire, auto_close, morning_stop_reminder, send_weekly_report)
 
 
 async def run_maintenance(point: Point, bot: Bot) -> None:

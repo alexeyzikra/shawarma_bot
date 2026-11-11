@@ -1,4 +1,4 @@
-"""Точка во время работы: её настройки, база и связь с чатами.
+"""Точка во время работы: её настройки, база и связь с чатом сотрудников.
 
 Объект Point передаётся в каждый обработчик. Код общий, а данные всегда
 берутся из конкретной точки, глобальных переменных с меню или базой нет.
@@ -21,6 +21,9 @@ from app.menu import Menu
 from app.telegram import send_reliably
 
 
+REPOST_FLAG = "repost_orders_after_migration"
+
+
 class DeliveryError(Exception):
     """Сообщение не удалось доставить в чат сотрудников."""
 
@@ -35,7 +38,7 @@ class Point:
     log: logging.Logger = field(init=False)
     in_trouble: bool = field(default=False, init=False)
     outbox_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
-    _resolved_chats: dict = field(default_factory=dict, init=False)
+    _staff_chat_id: int | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.log = logging.getLogger(f"point.{self.config.slug}")
@@ -77,44 +80,43 @@ class Point:
             self.alerts.forget(f"{self.slug}:trouble")
             self.alerts.notify(f"🟢 {self.name} ({self.slug}): снова работает")
 
-    # --- Чаты сотрудников и менеджера ---
+    # --- Чат сотрудников ---
 
-    async def resolved_chat(self, configured_id: int) -> int:
-        """id чата с учётом того, что Telegram мог его сменить.
+    def _migration_key(self) -> str:
+        return f"migrated_chat:{self.config.staff_chat_id}"
+
+    async def staff_chat_id(self) -> int:
+        """id чата сотрудников с учётом того, что Telegram мог его сменить.
 
         Запись привязана к старому id: если в point.toml указать другой чат,
         устаревшая подмена просто перестанет действовать.
         """
-        if configured_id not in self._resolved_chats:
-            migrated = await self.db.get_setting(f"migrated_chat:{configured_id}")
-            self._resolved_chats[configured_id] = int(migrated) if migrated else configured_id
-        return self._resolved_chats[configured_id]
+        if self._staff_chat_id is None:
+            migrated = await self.db.get_setting(self._migration_key())
+            self._staff_chat_id = int(migrated) if migrated else self.config.staff_chat_id
+        return self._staff_chat_id
 
-    async def staff_chat_id(self) -> int:
-        return await self.resolved_chat(self.config.staff_chat_id)
-
-    async def manager_chat_id(self) -> int:
-        return await self.resolved_chat(self.config.manager_chat_id)
-
-    async def apply_chat_migration(self, configured_id: int, new_chat_id: int) -> None:
+    async def apply_chat_migration(self, new_chat_id: int) -> None:
         """Группа стала супергруппой, и Telegram выдал ей новый id."""
-        await self.db.set_setting(f"migrated_chat:{configured_id}", str(new_chat_id))
-        self._resolved_chats[configured_id] = new_chat_id
-        role = "сотрудников" if configured_id == self.config.staff_chat_id else "менеджера"
-        key = "staff_chat_id" if configured_id == self.config.staff_chat_id else "manager_chat_id"
+        if await self.staff_chat_id() == new_chat_id:
+            return  # уже знаем: о смене могли сообщить и служебное сообщение, и ошибка отправки
+        await self.db.set_setting(self._migration_key(), str(new_chat_id))
+        # Telegram не присылает нажатия кнопок под сообщениями старой группы.
+        # Фоновая задача заново пришлёт незакрытые заказы в новую группу.
+        await self.db.set_setting(REPOST_FLAG, "1")
+        self._staff_chat_id = new_chat_id
         self.alerts.notify(
-            f"ℹ️ {self.name} ({self.slug}): Telegram сменил id чата {role} на {new_chat_id}. "
-            f"Бот переключился сам, но лучше обнови {key} в point.toml."
+            f"ℹ️ {self.name} ({self.slug}): Telegram сменил id чата сотрудников на {new_chat_id}. "
+            f"Бот переключился сам, но лучше обнови staff_chat_id в point.toml."
         )
 
     async def send_to_staff(self, bot: Bot, text: str, **kwargs) -> Message:
         """Отправляет в чат сотрудников или вызывает DeliveryError."""
-        configured = self.config.staff_chat_id
         try:
             try:
-                return await send_reliably(bot, await self.resolved_chat(configured), text, **kwargs)
+                return await send_reliably(bot, await self.staff_chat_id(), text, **kwargs)
             except TelegramMigrateToChat as error:
-                await self.apply_chat_migration(configured, error.migrate_to_chat_id)
-                return await send_reliably(bot, await self.resolved_chat(configured), text, **kwargs)
+                await self.apply_chat_migration(error.migrate_to_chat_id)
+                return await send_reliably(bot, await self.staff_chat_id(), text, **kwargs)
         except (TelegramAPIError, TelegramNetworkError) as error:
             raise DeliveryError(str(error)) from error

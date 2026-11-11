@@ -4,7 +4,7 @@ import asyncio
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from tests.helpers import MANAGER_A, STAFF_A, Harness, make_config
+from tests.helpers import STAFF_A, Harness, make_config
 
 
 def scenario(coro):
@@ -27,12 +27,10 @@ def test_staff_opens_stop_list_and_toggles_a_dish(tmp_path):
         await h.staff_tap("st:d:3")
         assert "🚫 Чай" in h.session.buttons_text(STAFF_A)
         assert await h.point.db.stopped_items() == {"dish:3"}
-        assert "В стоп-лист: Чай (Петя)" in h.session.last_in(MANAGER_A)
 
         await h.staff_tap("st:d:3")
         assert "✅ Чай" in h.session.buttons_text(STAFF_A)
         assert await h.point.db.stopped_items() == set()
-        assert "Снова в наличии: Чай (Петя)" in h.session.last_in(MANAGER_A)
         await h.stop()
 
     scenario(run())
@@ -204,7 +202,6 @@ def test_clear_all(tmp_path):
         assert "Чай" in h.session.last_in(STAFF_A) and "добавка Сыр" in h.session.last_in(STAFF_A)
         await h.staff_tap("st:clear")
         assert await h.point.db.stopped_items() == set()
-        assert "очищен" in h.session.last_in(MANAGER_A)
         await h.stop()
 
     scenario(run())
@@ -217,7 +214,7 @@ def test_stop_list_survives_restart_and_is_per_point(tmp_path):
         await a.stop()
         again = await Harness(make_config(), tmp_path).start()
         assert await again.point.db.stopped_items() == {"dish:3"}
-        other = await Harness(make_config(slug="b", number=2, staff=-1002, manager=-2002), tmp_path).start()
+        other = await Harness(make_config(slug="b", number=2, staff=-1002), tmp_path).start()
         assert await other.point.db.stopped_items() == set()
         await again.stop()
         await other.stop()

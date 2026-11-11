@@ -15,7 +15,7 @@ from datetime import datetime
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 
 from app.backup import make_backup, send_backup
-from app.config import TOKEN_RE, base_dir, config_warnings, load_points, load_settings
+from app.config import TOKEN_RE, base_dir, load_points, load_settings
 from app.db import Database
 from app.logs import mask_tokens, setup_logging
 from app.runner import run_all
@@ -71,22 +71,14 @@ async def command_check() -> int:
         print(f"  {config.slug} — «{config.name}», блюд в меню: {len(config.menu.dishes)}")
         problem = await check_online(config.token, config.staff_chat_id)
         if problem:
-            print(f"    ❌ чат сотрудников: {problem}\n       Бот добавлен в эту группу? id указан вместе с минусом?")
+            if "Unauthorized" in problem:
+                hint = "Токен неверный или отозван: проверь token в point.toml, его выдаёт @BotFather."
+            else:
+                hint = "Бот добавлен в эту группу? id группы указан вместе с минусом?"
+            print(f"    ❌ {problem}\n       {hint}")
             problems += 1
         else:
-            print("    ✅ чат сотрудников в порядке")
-        problem = await check_online(config.token, config.manager_chat_id)
-        if problem:
-            print(
-                f"    ❌ чат менеджера: {problem}\n"
-                f"       Если это группа, добавь в неё бота. Если это личная переписка, менеджер должен нажать /start."
-            )
-            problems += 1
-        else:
-            print("    ✅ чат менеджера в порядке")
-
-    for warning in config_warnings(configs):
-        print(f"\n  ⚠️ {warning}")
+            print("    ✅ всё в порядке")
 
     print(f"\nПроблем: {problems}" if problems else "\nВсё в порядке, можно перезапускать.")
     return 1 if problems else 0

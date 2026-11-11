@@ -47,7 +47,7 @@ from app.orders import (
     refresh_staff_message,
     staff_keyboard,
 )
-from app.outbox import flush_outbox, to_manager, to_staff
+from app.outbox import flush_outbox, to_staff
 from app.point import DeliveryError, Point
 from app.rules import allowed_minutes, closed_text, order_barrier, pickup_clock
 from app.stoplist import dish_is_stopped, extra_item, size_is_stopped, unavailable_lines
@@ -579,8 +579,7 @@ async def confirm_order(callback: CallbackQuery, state: FSMContext, bot: Bot, po
         )
         return
 
-    copy = to_manager(order, order_text(point, order, header="📋 Копия заказа"), silent=True, kind="manager_copy")
-    await point.db.mark_delivered(order_id, sent.message_id, [copy], now)
+    await point.db.mark_delivered(order_id, sent.message_id, now)
     # Сначала очищаем корзину: заказ уже передан, и повторное нажатие не должно создать второй.
     await state.clear()
     text = (
@@ -625,10 +624,7 @@ async def client_cancels_order(callback: CallbackQuery, bot: Bot, point: Point) 
         point.timestamp(),
         actor_id=callback.from_user.id,
         actor_name=order["customer_name"],
-        messages=[
-            to_staff(order, f"🙅 Клиент отменил заказ №{order_id}. Готовить не нужно."),
-            to_manager(order, f"🙅 Клиент отменил заказ №{order_id}"),
-        ],
+        messages=[to_staff(order, f"🙅 Клиент отменил заказ №{order_id}. Готовить не нужно.")],
     )
     if not done:
         await ack(callback, "Этот заказ уже нельзя отменить", show_alert=True)
@@ -647,6 +643,11 @@ async def fallback_message(message: Message, state: FSMContext) -> None:
         await message.answer("Нажмите кнопку под сообщением с заказом или наберите /start, чтобы начать заново.")
         return
     await message.answer("Чтобы сделать заказ, наберите /start")
+
+
+async def repeated_confirm(callback: CallbackQuery) -> None:
+    """Повторное нажатие «Подтвердить», когда заказ уже отправлен. Пугать клиента незачем."""
+    await ack(callback)
 
 
 async def fallback_callback(callback: CallbackQuery) -> None:
@@ -685,5 +686,6 @@ def build_client_router() -> Router:
     router.callback_query.register(confirm_order, F.data == "confirm", OrderStates.confirm)
     router.callback_query.register(cancel_order, F.data == "cancel_order")
     router.callback_query.register(client_cancels_order, F.data.startswith("co:c:"))
+    router.callback_query.register(repeated_confirm, F.data == "confirm")
     router.callback_query.register(fallback_callback)
     return router

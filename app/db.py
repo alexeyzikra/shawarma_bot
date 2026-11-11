@@ -62,7 +62,6 @@ MIGRATIONS = [
     UPDATE orders SET status = 'done' WHERE status = 'new';
 
     ALTER TABLE orders ADD COLUMN staff_message_id INTEGER;
-    ALTER TABLE orders ADD COLUMN manager_message_id INTEGER;
     ALTER TABLE orders ADD COLUMN customer_label TEXT;      -- «новый клиент» или число заказов на момент заказа
     ALTER TABLE orders ADD COLUMN status_by TEXT;           -- кто последним менял статус
     ALTER TABLE orders ADD COLUMN status_note TEXT;         -- причина отказа и подобное
@@ -91,13 +90,11 @@ MIGRATIONS = [
     CREATE TABLE outbox (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         created_at INTEGER NOT NULL,
-        target TEXT NOT NULL,             -- client | staff | manager
+        target TEXT NOT NULL,             -- client | staff
         chat_id INTEGER,                  -- только для клиента
         order_id INTEGER,
-        kind TEXT NOT NULL DEFAULT '',    -- manager_copy: копия заказа, её id запоминаем
         text TEXT NOT NULL,
-        markup TEXT,                      -- кнопки в формате JSON
-        silent INTEGER NOT NULL DEFAULT 0
+        markup TEXT                       -- кнопки в формате JSON
     );
 
     CREATE TABLE stop_list (
@@ -341,7 +338,7 @@ class Database:
 
         return await self._run(work)
 
-    async def mark_delivered(self, order_id: int, staff_message_id: int, messages: list[dict], now: int) -> None:
+    async def mark_delivered(self, order_id: int, staff_message_id: int, now: int) -> None:
         """Заказ дошёл до чата сотрудников: теперь он новый, таймеры пошли."""
 
         def work(conn):
@@ -350,7 +347,6 @@ class Database:
                 # Персонал мог успеть нажать кнопку раньше, чем сюда дошла программа.
                 conn.execute("UPDATE orders SET status = 'new' WHERE id = ? AND status = 'sending'", (order_id,))
                 _log_event(conn, order_id, "new", None, None, None, now)
-                _enqueue(conn, messages, now)
 
         await self._run(work)
 
@@ -418,6 +414,13 @@ class Database:
 
         return await self._run(work)
 
+    async def set_staff_message(self, order_id: int, message_id: int) -> None:
+        def work(conn):
+            with conn:
+                conn.execute("UPDATE orders SET staff_message_id = ? WHERE id = ?", (message_id, order_id))
+
+        await self._run(work)
+
     async def record_reminder(self, order_id: int, number: int, messages: list[dict], now: int) -> None:
         def work(conn):
             with conn:
@@ -440,16 +443,16 @@ class Database:
         await self._run(work)
 
     async def outbox_pending(self, limit: int = 100) -> list[dict]:
-        """Сначала клиенты, потом персонал, потом менеджер. Внутри каждой группы порядок сохраняется.
+        """Сначала клиенты, потом персонал. Внутри каждой группы порядок сохраняется.
 
-        Если чат менеджера сломан, его сообщения копятся, но не должны мешать клиентам.
+        Если чат сотрудников сломан, его сообщения копятся, но не должны мешать клиентам.
         """
 
         def work(conn):
             rows = conn.execute(
                 """
                 SELECT * FROM outbox
-                ORDER BY CASE target WHEN 'client' THEN 0 WHEN 'staff' THEN 1 ELSE 2 END, id
+                ORDER BY CASE target WHEN 'client' THEN 0 ELSE 1 END, id
                 LIMIT ?
                 """,
                 (limit,),
@@ -462,13 +465,6 @@ class Database:
         def work(conn):
             with conn:
                 conn.execute("DELETE FROM outbox WHERE id = ?", (message_id,))
-
-        await self._run(work)
-
-    async def set_manager_message(self, order_id: int, message_id: int) -> None:
-        def work(conn):
-            with conn:
-                conn.execute("UPDATE orders SET manager_message_id = ? WHERE id = ?", (message_id, order_id))
 
         await self._run(work)
 
@@ -570,8 +566,8 @@ def _log_event(conn, order_id, status, actor_id, actor_name, note, now) -> None:
 def _enqueue(conn, messages: list[dict], now: int) -> None:
     conn.executemany(
         """
-        INSERT INTO outbox (created_at, target, chat_id, order_id, kind, text, markup, silent)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO outbox (created_at, target, chat_id, order_id, text, markup)
+        VALUES (?, ?, ?, ?, ?, ?)
         """,
         [
             (
@@ -579,10 +575,8 @@ def _enqueue(conn, messages: list[dict], now: int) -> None:
                 message["target"],
                 message.get("chat_id"),
                 message.get("order_id"),
-                message.get("kind", ""),
                 message["text"],
                 message.get("markup"),
-                int(message.get("silent", False)),
             )
             for message in messages
         ],

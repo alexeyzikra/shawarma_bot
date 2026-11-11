@@ -80,10 +80,10 @@ def status_line(point: Point, order: dict) -> str:
     return status
 
 
-def order_text(point: Point, order: dict, header: str = "🆕 Заказ") -> str:
+def order_text(point: Point, order: dict) -> str:
     label = f"\n{order['customer_label']}" if order["customer_label"] else ""
     return (
-        f"{header} №{order['id']}\n\n"
+        f"🆕 Заказ №{order['id']}\n\n"
         f"Клиент: {order['customer_name']} ({contact(order)}){label}\n"
         f"{items_lines(order)}\n"
         f"Сумма: {format_price(order['total'])}, оплата при получении\n"
@@ -135,15 +135,21 @@ async def refresh_staff_message(point: Point, bot: Bot, order_id: int) -> None:
     order = await point.db.get_order(order_id)
     if order is None or not order["staff_message_id"]:
         return
-    try:
-        await bot.edit_message_text(
-            order_text(point, order),
-            chat_id=await point.staff_chat_id(),
-            message_id=order["staff_message_id"],
-            reply_markup=staff_keyboard(point, order),
-        )
-    except TelegramBadRequest as error:
-        if "message is not modified" not in str(error):
+    # Если группа стала супергруппой, старые заказы остались под старым id.
+    chats = dict.fromkeys([await point.staff_chat_id(), point.config.staff_chat_id])
+    for chat_id in chats:
+        try:
+            await bot.edit_message_text(
+                order_text(point, order),
+                chat_id=chat_id,
+                message_id=order["staff_message_id"],
+                reply_markup=staff_keyboard(point, order),
+            )
+            return
+        except TelegramBadRequest as error:
+            if "message is not modified" in str(error):
+                return
             point.log.info("Не удалось обновить сообщение заказа %s: %s", order_id, error)
-    except (TelegramAPIError, TelegramNetworkError) as error:
-        point.log.info("Не удалось обновить сообщение заказа %s: %s", order_id, error)
+        except (TelegramAPIError, TelegramNetworkError) as error:
+            point.log.info("Не удалось обновить сообщение заказа %s: %s", order_id, error)
+            return

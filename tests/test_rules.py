@@ -10,7 +10,7 @@ from app.config import Limits
 from app.hours import describe_moment, parse_schedule
 from app.menu import ConfigError
 from app.rules import block_state
-from tests.helpers import CLIENT_ID, MANAGER_A, STAFF_A, Harness, make_config
+from tests.helpers import CLIENT_ID, STAFF_A, Harness, make_config
 
 MINSK = ZoneInfo("Europe/Minsk")
 DAY = 86400
@@ -368,12 +368,13 @@ def test_first_no_show_warns_second_blocks_only_at_this_point(tmp_path):
         a.freeze_time()
         await make_no_show(a)
         assert "отмечен как незабранный" in a.session.last_screen()
-        assert "заблокирован" not in a.session.last_in(MANAGER_A)
+        assert "клиент не пришёл" in a.session.sent_to(STAFF_A)[-1]
+        assert "заблокирован" not in a.session.sent_to(STAFF_A)[-1]
 
         await make_no_show(a)
         assert "предзаказ недоступен до" in a.session.last_screen()
-        assert "заблокирован до" in a.session.last_in(MANAGER_A)
-        assert any(data.startswith("m:ub:") for data in a.session.last_keyboard(MANAGER_A))
+        assert "заблокирован до" in a.session.sent_to(STAFF_A)[-1]
+        assert any(data.startswith("m:ub:") for data in a.session.last_keyboard(STAFF_A))
 
         # Заблокированный клиент видит понятное объяснение, корзина на месте.
         await a.text("/start")
@@ -382,7 +383,7 @@ def test_first_no_show_warns_second_blocks_only_at_this_point(tmp_path):
         assert "Предзаказ недоступен" in a.session.last_screen() and "Чай" in a.session.last_screen()
 
         # В другой точке этот же клиент заказывает спокойно: данные не смешиваются.
-        b = await Harness(make_config(slug="b", number=2, staff=-1002, manager=-2002, name="Б"), tmp_path).start()
+        b = await Harness(make_config(slug="b", number=2, staff=-1002, name="Б"), tmp_path).start()
         await b.place_order()
         assert "отправлен" in b.session.last_screen()
         await a.stop()
@@ -413,7 +414,7 @@ def test_mistaken_no_show_can_be_undone_and_block_disappears(tmp_path):
         second = await make_no_show(h)
         await h.staff_tap(f"o:u:{second['id']}")
         assert "снята" in h.session.last_screen()
-        assert "отменена" in h.session.last_in(MANAGER_A)
+        assert "отменена" in h.session.sent_to(STAFF_A)[-1]
         assert (await h.point.db.get_order(second["id"]))["status"] == "ready"
         fresh = await h.place_order()
         assert fresh["status"] == "new"
@@ -422,18 +423,19 @@ def test_mistaken_no_show_can_be_undone_and_block_disappears(tmp_path):
     scenario(run())
 
 
-def test_manager_can_unblock_and_client_is_told(tmp_path):
+def test_unblock_from_staff_chat_and_client_is_told(tmp_path):
     async def run():
         h = await Harness(make_config(), tmp_path).start()
         h.freeze_time()
         await make_no_show(h)
         await make_no_show(h)
 
-        await h.manager_text("/blocked")
-        assert "Иван" in h.session.last_in(MANAGER_A)
-        await h.tap(f"m:ub:{CLIENT_ID}", chat_id=MANAGER_A, chat_type="supergroup", user_id=600)
+        await h.staff_text("/blocked")
+        assert "Иван" in h.session.last_in(STAFF_A)
+        assert f"m:ul:{CLIENT_ID}" in h.session.last_keyboard(STAFF_A)
+        await h.staff_tap(f"m:ul:{CLIENT_ID}")
         assert "снова доступен" in h.session.last_screen()
-        assert "Заблокированных клиентов нет" in h.session.last_in(MANAGER_A)
+        assert any("Заблокированных клиентов нет" in text for text in h.session.texts_in(STAFF_A))
         h.advance(minutes=1)
         assert (await h.place_order())["status"] == "new"
 
@@ -445,14 +447,38 @@ def test_manager_can_unblock_and_client_is_told(tmp_path):
     scenario(run())
 
 
-def test_only_manager_chat_can_unblock(tmp_path):
+def test_unblock_keeps_the_no_show_record(tmp_path):
+    """Найдено в настоящем Telegram: разблокировка затирала запись о неявке, а это след для контроля кассы."""
+    from aiogram.methods import EditMessageReplyMarkup, EditMessageText
+
     async def run():
         h = await Harness(make_config(), tmp_path).start()
         h.freeze_time()
         await make_no_show(h)
         await make_no_show(h)
-        await h.tap(f"m:ub:{CLIENT_ID}")                                                # клиент сам себе
-        await h.tap(f"m:ub:{CLIENT_ID}", chat_id=STAFF_A, chat_type="supergroup", user_id=500)  # и персонал
+        record_buttons = h.session.last_keyboard(STAFF_A)
+        assert f"m:ub:{CLIENT_ID}" in record_buttons
+
+        edits_before = len([m for m in h.session.requests if isinstance(m, EditMessageText)])
+        await h.staff_tap(f"m:ub:{CLIENT_ID}", name="Маша")
+        edits_after = len([m for m in h.session.requests if isinstance(m, EditMessageText)])
+        assert edits_after == edits_before  # текст записи не меняли
+        assert any(isinstance(m, EditMessageReplyMarkup) and m.reply_markup is None for m in h.session.requests)
+        assert "Блокировка снята: Иван (снял Маша)" in h.session.sent_to(STAFF_A)[-1]
+        assert "снова доступен" in h.session.last_screen()
+        await h.stop()
+
+    scenario(run())
+
+
+def test_client_cannot_unblock_himself(tmp_path):
+    async def run():
+        h = await Harness(make_config(), tmp_path).start()
+        h.freeze_time()
+        await make_no_show(h)
+        await make_no_show(h)
+        await h.tap(f"m:ub:{CLIENT_ID}")
+        await h.tap(f"m:ub:{CLIENT_ID}", chat_id=-777, chat_type="supergroup")  # и из чужой группы
         await h.text("/start")
         await h.tap("dish:3")
         await h.tap("checkout")

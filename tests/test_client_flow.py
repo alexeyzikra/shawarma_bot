@@ -85,6 +85,8 @@ def test_double_tap_on_confirm_creates_one_order(tmp_path):
         await asyncio.gather(h.tap("confirm"), h.tap("confirm"), h.tap("confirm"))
         assert len(await h.point.db.list_orders()) == 1
         assert len(h.session.sent_to(STAFF_A)) == 1
+        # Найдено в настоящем Telegram: второе нажатие показывало пугающее «экран неактуален».
+        assert not any("неактуален" in text for text in h.session.answers())
         await h.stop()
 
     scenario(run())
@@ -374,7 +376,7 @@ def test_two_points_share_nothing(tmp_path):
     async def run():
         a = await Harness(make_config(), tmp_path).start()
         b = await Harness(
-            make_config(slug="b", number=2, staff=STAFF_B, manager=-2002, name="Точка Б", menu=MENU_B), tmp_path
+            make_config(slug="b", number=2, staff=STAFF_B, name="Точка Б", menu=MENU_B), tmp_path
         ).start()
 
         await a.fill_cart_and_reach_confirm(name="Иван из А")

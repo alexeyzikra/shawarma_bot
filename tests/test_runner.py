@@ -83,7 +83,7 @@ class World:
 def two_points():
     return [
         make_config(),
-        make_config(slug="b", number=2, staff=STAFF_B, manager=-2002, name="Точка Б", menu=MENU_B),
+        make_config(slug="b", number=2, staff=STAFF_B, name="Точка Б", menu=MENU_B),
     ]
 
 
@@ -264,7 +264,7 @@ def test_button_pressed_during_downtime_beats_the_auto_cancel_timer(tmp_path):
         await db.open()
         created = int(time.time()) - 15 * 60
         order_id = await db.create_order(777, "c", "Иван", [{"label": "Чай", "qty": 1}], 210, 30, now=created)
-        await db.mark_delivered(order_id, 5, [], created)
+        await db.mark_delivered(order_id, 5, created)
         await db.close()
 
         world = World(tmp_path, [make_config()])

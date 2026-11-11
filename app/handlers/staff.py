@@ -25,10 +25,10 @@ from app.orders import (
     decline_keyboard,
     refresh_staff_message,
 )
-from app.outbox import flush_outbox, to_client, to_manager, to_staff
+from app.outbox import flush_outbox, to_client, to_staff
 from app.point import Point
 from app.rules import block_state
-from app.stoplist import describe_stopped, dish_is_stopped, dish_item, extra_item, item_label, size_is_stopped, size_item
+from app.stoplist import describe_stopped, dish_is_stopped, dish_item, extra_item, size_is_stopped, size_item
 from app.telegram import ack, show
 
 # Показываем, если заказ уже изменил другой сотрудник (или кто-то нажал старую кнопку).
@@ -36,8 +36,21 @@ ALREADY_HANDLED = "Этот заказ уже обработан"
 
 
 async def in_staff_chat(event, point: Point) -> bool:
+    """Событие пришло из чата сотрудников этой точки.
+
+    Подходят и новый, и старый id: в момент смены группы на супергруппу нажатие
+    могло быть сделано ещё в старой. Дальше Telegram из старой группы нажатия
+    не присылает, поэтому незакрытые заказы бот присылает заново (см. maintenance).
+    """
     message = event.message if isinstance(event, CallbackQuery) else event
-    return message is not None and message.chat.id == await point.staff_chat_id()
+    if message is None:
+        return False
+    return message.chat.id in (await point.staff_chat_id(), point.config.staff_chat_id)
+
+
+async def chat_migrated(message: Message, point: Point) -> None:
+    """Telegram сообщил, что группа стала супергруппой: узнаём новый id сразу, а не при первой ошибке."""
+    await point.apply_chat_migration(message.migrate_to_chat_id)
 
 
 def order_id_from(callback: CallbackQuery) -> tuple[int | None, list[str]]:
@@ -90,7 +103,6 @@ async def accept_order(callback: CallbackQuery, bot: Bot, point: Point) -> None:
                 f"Если планы изменились, отмените заказ кнопкой ниже: так мы не будем готовить зря.",
                 client_cancel_keyboard(order_id),
             ),
-            to_manager(order, f"✅ Заказ №{order_id} принят ({by}), готов к {clock}", silent=True),
         ],
     )
     await finish(callback, bot, point, order_id, done, f"Принято, клиент знает: к {clock}")
@@ -132,10 +144,11 @@ async def decline_order(callback: CallbackQuery, bot: Bot, point: Point) -> None
             f"😔 К сожалению, точка не может выполнить заказ №{order_id}{because}.\n"
             f"Платить ничего не нужно. Можно оформить другой заказ: /start",
         ),
-        to_manager(order, f"❌ Отказ по заказу №{order_id} ({by}): {label}. Сумма {format_price(order['total'])}"),
     ]
+    staff_note = f"❌ Отказ по заказу №{order_id} ({by}): {label}. Сумма {format_price(order['total'])}"
     if rest[0] == "item":
-        messages.append(to_staff(order, "Закончилась позиция? Отметьте её, чтобы её не заказывали снова: /stop"))
+        staff_note += "\n\nЗакончилась позиция? Отметьте её, чтобы её не заказывали снова: /stop"
+    messages.append(to_staff(order, staff_note))
     done = await point.db.transition(
         order_id,
         (SENDING, NEW) if seen_status in (SENDING, NEW) else (ACCEPTED,),
@@ -165,10 +178,7 @@ async def mark_ready(callback: CallbackQuery, bot: Bot, point: Point) -> None:
         actor_id=callback.from_user.id,
         actor_name=by,
         fields={"ready_at": now},
-        messages=[
-            to_client(order, f"🌯 Заказ №{order_id} готов, можно забирать!\nОплата при получении."),
-            to_manager(order, f"🌯 Заказ №{order_id} готов ({by})", silent=True),
-        ],
+        messages=[to_client(order, f"🌯 Заказ №{order_id} готов, можно забирать!\nОплата при получении.")],
     )
     await finish(callback, bot, point, order_id, done, "Клиент узнал, что заказ готов")
 
@@ -203,10 +213,10 @@ async def mark_no_show(callback: CallbackQuery, bot: Bot, point: Point) -> None:
         )
 
     by = callback.from_user.full_name
-    manager_text = f"🚫 Заказ №{order_id}: клиент не пришёл (отметил {by}). Сумма {format_price(order['total'])}"
+    staff_note = f"🚫 Заказ №{order_id}: клиент не пришёл (отметил {by}). Сумма {format_price(order['total'])}"
     markup = None
     if blocked:
-        manager_text += f"\n⛔ {order['customer_name']}: предзаказ заблокирован до {point.moment(until).strftime('%d.%m')}"
+        staff_note += f"\n⛔ {order['customer_name']}: предзаказ заблокирован до {point.moment(until).strftime('%d.%m')}"
         markup = unblock_keyboard(order["user_id"])
 
     done = await point.db.transition(
@@ -217,7 +227,7 @@ async def mark_no_show(callback: CallbackQuery, bot: Bot, point: Point) -> None:
         actor_id=callback.from_user.id,
         actor_name=by,
         fields={"no_show_at": now},
-        messages=[to_client(order, client_text), to_manager(order, manager_text, markup=markup)],
+        messages=[to_client(order, client_text), to_staff(order, staff_note, markup)],
     )
     await finish(callback, bot, point, order_id, done, "Неявка отмечена. Если по ошибке, её можно отменить")
 
@@ -239,7 +249,7 @@ async def undo_no_show(callback: CallbackQuery, bot: Bot, point: Point) -> None:
         fields={"no_show_at": None},
         messages=[
             to_client(order, f"Отметка о неявке по заказу №{order_id} снята. Приносим извинения 🙏"),
-            to_manager(order, f"↩️ Заказ №{order_id}: отметка о неявке отменена ({by})"),
+            to_staff(order, f"↩️ Заказ №{order_id}: отметка о неявке отменена ({by})"),
         ],
     )
     await finish(callback, bot, point, order_id, done, "Отметка снята")
@@ -323,24 +333,17 @@ async def stop_category(callback: CallbackQuery, point: Point) -> None:
 
 
 async def _toggle(point: Point, callback: CallbackQuery, item: str) -> tuple[bool, set[str]]:
-    """Переключает позицию и сообщает менеджеру. Возвращает (теперь в стопе?, весь стоп-лист)."""
+    """Переключает позицию. Возвращает (теперь в стопе?, весь стоп-лист)."""
     stopped = await point.db.stopped_items()
     now_stopped = item not in stopped
-    by = callback.from_user.full_name
     if now_stopped:
-        await point.db.stop_add([item], by, point.timestamp())
+        await point.db.stop_add([item], callback.from_user.full_name, point.timestamp())
     else:
         await point.db.stop_remove([item])
-    await _note_to_manager(point, f"{'🚫 В стоп-лист' if now_stopped else '✅ Снова в наличии'}: "
-                                  f"{item_label(point.menu, item)} ({by})")
     return now_stopped, await point.db.stopped_items()
 
 
-async def _note_to_manager(point: Point, text: str) -> None:
-    await point.db.enqueue([to_manager(None, text, silent=True)], point.timestamp())
-
-
-async def stop_dish(callback: CallbackQuery, bot: Bot, point: Point) -> None:
+async def stop_dish(callback: CallbackQuery, point: Point) -> None:
     parts = callback.data.split(":")
     dish = point.menu.dishes.get(int(parts[2])) if len(parts) == 3 and parts[2].isdecimal() else None
     if dish is None:
@@ -354,10 +357,9 @@ async def stop_dish(callback: CallbackQuery, bot: Bot, point: Point) -> None:
     now_stopped, stopped = await _toggle(point, callback, dish_item(dish.id))
     await show(callback, point.menu.categories[dish.category].title, stop_category_keyboard(point, dish.category, stopped))
     await ack(callback, f"{dish.name}: {'нет в наличии' if now_stopped else 'снова есть'}")
-    await flush_outbox(point, bot)
 
 
-async def stop_size(callback: CallbackQuery, bot: Bot, point: Point) -> None:
+async def stop_size(callback: CallbackQuery, point: Point) -> None:
     parts = callback.data.split(":")
     dish = point.menu.dishes.get(int(parts[2])) if len(parts) == 4 and parts[2].isdecimal() else None
     index = int(parts[3]) if dish is not None and parts[3].isdecimal() else None
@@ -370,35 +372,27 @@ async def stop_size(callback: CallbackQuery, bot: Bot, point: Point) -> None:
         await point.db.stop_remove([dish_item(dish.id)])
         others = [size_item(dish.id, i) for i in range(len(dish.sizes)) if i != index]
         await point.db.stop_add(others, callback.from_user.full_name, point.timestamp())
-        await _note_to_manager(point, f"✅ Снова в наличии: {item_label(point.menu, size_item(dish.id, index))} "
-                                      f"({callback.from_user.full_name})")
         stopped = await point.db.stopped_items()
     else:
         _, stopped = await _toggle(point, callback, size_item(dish.id, index))
     await show(callback, f"{dish.name}: какие размеры закончились?", stop_sizes_keyboard(point, dish.id, stopped))
     await ack(callback)
-    await flush_outbox(point, bot)
 
 
-async def stop_all_sizes(callback: CallbackQuery, bot: Bot, point: Point) -> None:
+async def stop_all_sizes(callback: CallbackQuery, point: Point) -> None:
     parts = callback.data.split(":")
     dish = point.menu.dishes.get(int(parts[2])) if len(parts) == 3 and parts[2].isdecimal() else None
     if dish is None:
         await stop_root(callback, point)
         return
-    by = callback.from_user.full_name
     items = [dish_item(dish.id)] + [size_item(dish.id, i) for i in range(len(dish.sizes))]
-    if dish_is_stopped(dish, await point.db.stopped_items()):
-        await point.db.stop_remove(items)
-        await _note_to_manager(point, f"✅ Снова в наличии: {dish.name} ({by})")
-    else:
-        await point.db.stop_remove(items)
-        await point.db.stop_add([dish_item(dish.id)], by, point.timestamp())
-        await _note_to_manager(point, f"🚫 В стоп-лист: {dish.name} ({by})")
+    was_stopped = dish_is_stopped(dish, await point.db.stopped_items())
+    await point.db.stop_remove(items)
+    if not was_stopped:
+        await point.db.stop_add([dish_item(dish.id)], callback.from_user.full_name, point.timestamp())
     stopped = await point.db.stopped_items()
     await show(callback, f"{dish.name}: какие размеры закончились?", stop_sizes_keyboard(point, dish.id, stopped))
     await ack(callback)
-    await flush_outbox(point, bot)
 
 
 async def stop_extras(callback: CallbackQuery, point: Point) -> None:
@@ -407,7 +401,7 @@ async def stop_extras(callback: CallbackQuery, point: Point) -> None:
     await ack(callback)
 
 
-async def stop_extra(callback: CallbackQuery, bot: Bot, point: Point) -> None:
+async def stop_extra(callback: CallbackQuery, point: Point) -> None:
     parts = callback.data.split(":")
     extra = point.menu.extras.get(int(parts[2])) if len(parts) == 3 and parts[2].isdecimal() else None
     if extra is None:
@@ -416,16 +410,13 @@ async def stop_extra(callback: CallbackQuery, bot: Bot, point: Point) -> None:
     now_stopped, stopped = await _toggle(point, callback, extra_item(extra.id))
     await show(callback, "Добавки:", stop_extras_keyboard(point, stopped))
     await ack(callback, f"{extra.name}: {'нет в наличии' if now_stopped else 'снова есть'}")
-    await flush_outbox(point, bot)
 
 
-async def stop_clear(callback: CallbackQuery, bot: Bot, point: Point) -> None:
+async def stop_clear(callback: CallbackQuery, point: Point) -> None:
     await point.db.stop_clear()
-    await _note_to_manager(point, f"✅ Стоп-лист очищен ({callback.from_user.full_name})")
     stopped = await point.db.stopped_items()
     await show(callback, stop_root_text(point, stopped), stop_root_keyboard(point, stopped))
     await ack(callback, "Всё снова в наличии")
-    await flush_outbox(point, bot)
 
 
 async def stop_close(callback: CallbackQuery, point: Point) -> None:
@@ -437,8 +428,11 @@ async def stop_close(callback: CallbackQuery, point: Point) -> None:
 async def staff_help(message: Message) -> None:
     await message.answer(
         "Заказы приходят сюда, отвечайте кнопками под заказом.\n"
-        "Закончилась позиция: /stop\n"
-        "Кнопка «Не пришёл» доступна после времени, к которому должен прийти клиент."
+        "Кнопка «Не пришёл» доступна после времени, к которому должен прийти клиент.\n\n"
+        "/stop — что закончилось\n"
+        "/stats — статистика за 7 дней, /stats 30 — за 30 дней\n"
+        "/blocked — клиенты, заблокированные за неявки\n\n"
+        "Каждый понедельник сюда приходит сводка за неделю."
     )
 
 
@@ -447,6 +441,7 @@ def build_staff_router() -> Router:
     router.message.filter(in_staff_chat)
     router.callback_query.filter(in_staff_chat)
 
+    router.message.register(chat_migrated, F.migrate_to_chat_id)
     router.message.register(stop_command, Command("stop"))
     router.message.register(staff_help, Command("help"))
 

@@ -17,7 +17,7 @@ from app.config import Settings
 from app.db import MIGRATIONS, Database
 from app.heartbeat import check_disk, notify_systemd
 from app.stats import compute_stats, format_report
-from tests.helpers import MANAGER_A, STAFF_A, FakeSession, Harness, make_config, token
+from tests.helpers import STAFF_A, FakeSession, Harness, make_config, token
 
 MINSK = ZoneInfo("Europe/Minsk")
 
@@ -83,29 +83,28 @@ def test_report_with_no_orders():
     assert "Средний чек: —" in format_report("Донер", "неделя", compute_stats([], 0, 10))
 
 
-def test_stats_command_only_in_manager_chat(tmp_path):
+def test_stats_command_works_only_in_staff_chat(tmp_path):
     async def run():
         h = await Harness(make_config(), tmp_path).start()
         h.freeze_time()
         order_row = await h.place_order()
         await h.staff_tap(f"o:a:{order_row['id']}:10")
 
-        await h.manager_text("/stats")
-        text = h.session.last_in(MANAGER_A)
+        await h.staff_text("/stats")
+        text = h.session.last_in(STAFF_A)
         assert "Заказов через бота: 1" in text and "2,10 руб." in text
 
-        before = h.session.texts_in(STAFF_A)[:]
-        await h.text("/stats", chat_id=STAFF_A, chat_type="supergroup", user_id=500)
-        await h.text("/stats")
-        assert h.session.texts_in(STAFF_A) == before
+        await h.text("/stats")  # клиент выручку не видит
         assert "Заказов через бота" not in h.session.last_screen()
+        await h.text("/stats", chat_id=-777, chat_type="supergroup")  # и чужая группа тоже
+        assert h.session.texts_in(-777) == []
 
-        await h.manager_text("/stats 30")
-        assert "Заказов через бота: 1" in h.session.last_in(MANAGER_A)
-        await h.manager_text("/stats мусор")
-        assert "число дней" in h.session.last_in(MANAGER_A)
-        await h.manager_text("/stats 99999")
-        assert "число дней" in h.session.last_in(MANAGER_A)
+        await h.staff_text("/stats 30")
+        assert "Заказов через бота: 1" in h.session.last_in(STAFF_A)
+        await h.staff_text("/stats мусор")
+        assert "число дней" in h.session.last_in(STAFF_A)
+        await h.staff_text("/stats 99999")
+        assert "число дней" in h.session.last_in(STAFF_A)
         await h.stop()
 
     scenario(run())
@@ -123,12 +122,12 @@ def test_weekly_report_is_sent_once_and_covers_last_week(tmp_path):
         # Понедельник 9 ноября, 9:59: ещё рано.
         h.freeze_time(datetime(2026, 11, 9, 9, 59, tzinfo=MINSK).timestamp())
         await h.maintenance()
-        assert not any("📊" in t for t in h.session.sent_to(MANAGER_A))
+        assert not any("📊" in t for t in h.session.sent_to(STAFF_A))
 
         h.advance(minutes=2)
         await h.maintenance()
         await h.maintenance()
-        reports = [t for t in h.session.sent_to(MANAGER_A) if "📊" in t]
+        reports = [t for t in h.session.sent_to(STAFF_A) if "📊" in t]
         assert len(reports) == 1
         assert "неделя 02.11–08.11" in reports[0] and "Заказов через бота: 1" in reports[0]
         await h.stop()
@@ -148,14 +147,14 @@ def test_weekly_report_catches_up_after_downtime_and_after_restart(tmp_path):
         after = await Harness(make_config(), tmp_path).start()
         after.freeze_time(datetime(2026, 11, 11, 8, 0, tzinfo=MINSK).timestamp())
         await after.maintenance()
-        assert sum("📊" in t for t in after.session.sent_to(MANAGER_A)) == 1
+        assert sum("📊" in t for t in after.session.sent_to(STAFF_A)) == 1
         await after.stop()
 
         # Перезапуск не присылает сводку второй раз.
         again = await Harness(make_config(), tmp_path).start()
         again.freeze_time(datetime(2026, 11, 11, 9, 0, tzinfo=MINSK).timestamp())
         await again.maintenance()
-        assert not any("📊" in t for t in again.session.sent_to(MANAGER_A))
+        assert not any("📊" in t for t in again.session.sent_to(STAFF_A))
         await again.stop()
 
     scenario(run())
@@ -166,7 +165,44 @@ def test_no_weekly_report_before_first_order(tmp_path):
         h = await Harness(make_config(), tmp_path).start()
         h.freeze_time(datetime(2026, 11, 9, 12, 0, tzinfo=MINSK).timestamp())
         await h.maintenance()
-        assert h.session.texts_in(MANAGER_A) == []
+        assert not any("📊" in t for t in h.session.texts_in(STAFF_A))
+        await h.stop()
+
+    scenario(run())
+
+
+def test_no_report_right_after_the_very_first_order(tmp_path):
+    """Настоящий случай: после первого заказа новой точки сразу приходила сводка с нулями за прошлую неделю."""
+
+    async def run():
+        h = await Harness(make_config(), tmp_path).start()
+        h.freeze_time(datetime(2026, 11, 11, 12, 0, tzinfo=MINSK).timestamp())
+        await h.place_order()
+        await h.maintenance()
+        assert not any("📊" in t for t in h.session.sent_to(STAFF_A))
+
+        # Следующая неделя уже с данными: сводка приходит.
+        h.freeze_time(datetime(2026, 11, 16, 11, 0, tzinfo=MINSK).timestamp())
+        await h.maintenance()
+        reports = [t for t in h.session.sent_to(STAFF_A) if "📊" in t]
+        assert len(reports) == 1 and "Заказов через бота: 1" in reports[0]
+        await h.stop()
+
+    scenario(run())
+
+
+def test_quiet_week_after_start_is_still_reported(tmp_path):
+    """Неделя без заказов у работающей точки — полезная новость для владельца."""
+
+    async def run():
+        h = await Harness(make_config(), tmp_path).start()
+        h.freeze_time(datetime(2026, 11, 3, 12, 0, tzinfo=MINSK).timestamp())
+        await h.point.db.set_setting("weekly_report_week", "2026-11-02")
+        await h.place_order()
+        h.freeze_time(datetime(2026, 11, 16, 11, 0, tzinfo=MINSK).timestamp())
+        await h.maintenance()
+        reports = [t for t in h.session.sent_to(STAFF_A) if "📊" in t]
+        assert len(reports) == 1 and "неделя 09.11–15.11" in reports[0] and "Заказов через бота: 0" in reports[0]
         await h.stop()
 
     scenario(run())

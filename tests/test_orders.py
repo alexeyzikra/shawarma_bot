@@ -5,17 +5,17 @@ import asyncio
 from aiogram.exceptions import TelegramForbiddenError, TelegramNetworkError
 from aiogram.methods import SendMessage
 
-from app.config import Timers
+from app.config import Limits, Timers
 from app.orders import order_text
-from app.outbox import to_manager
-from tests.helpers import CLIENT_ID, MANAGER_A, STAFF_A, FakeSession, Harness, make_config
+from app.outbox import to_staff
+from tests.helpers import CLIENT_ID, STAFF_A, FakeSession, Harness, make_config
 
 
 def scenario(coro):
     return asyncio.run(coro)
 
 
-def test_order_shows_buttons_and_reaches_manager(tmp_path):
+def test_order_reaches_staff_with_buttons(tmp_path):
     async def run():
         h = await Harness(make_config(), tmp_path).start()
         order = await h.place_order()
@@ -28,11 +28,7 @@ def test_order_shows_buttons_and_reaches_manager(tmp_path):
         assert f"№{order['id']}" in staff and "Иван" in staff and "Новый клиент" in staff
         buttons = h.session.last_keyboard(STAFF_A)
         assert f"o:a:{order['id']}:c" in buttons and f"o:a:{order['id']}:15" in buttons and f"o:d:{order['id']}" in buttons
-
-        copy = h.session.last_in(MANAGER_A)
-        assert "Копия заказа" in copy and "2,10 руб." in copy
-        assert h.session.last_keyboard(MANAGER_A) == []  # менеджер не может нажать за персонал
-        assert (await h.point.db.get_order(order["id"]))["manager_message_id"] is not None
+        assert "2,10 руб." in staff
         await h.stop()
 
     scenario(run())
@@ -54,7 +50,7 @@ def test_accept_with_minutes_tells_client_when_to_come(tmp_path):
         assert saved["status"] == "accepted" and saved["status_by"] == "Петя"
         assert f"Принят (Петя), готов к {expected}" in h.session.last_in(STAFF_A)
         assert f"o:r:{order['id']}" in h.session.last_keyboard(STAFF_A)
-        assert "принят (Петя)" in h.session.last_in(MANAGER_A)
+        assert len(h.session.sent_to(STAFF_A)) == 1  # статус правит заказ и не шумит новым сообщением
         await h.stop()
 
     scenario(run())
@@ -113,8 +109,7 @@ def test_decline_needs_a_second_tap_and_gives_reason(tmp_path):
         saved = await h.point.db.get_order(order["id"])
         assert saved["status"] == "declined" and saved["status_note"] == "Слишком много заказов"
         assert "слишком много заказов" in h.session.last_screen() and "Платить ничего не нужно" in h.session.last_screen()
-        assert "Отказ по заказу" in h.session.last_in(MANAGER_A)
-        assert h.session.last_keyboard(STAFF_A) == []
+        assert "Отказ по заказу" in h.session.sent_to(STAFF_A)[-1] and "Петя" in h.session.sent_to(STAFF_A)[-1]
         await h.stop()
 
     scenario(run())
@@ -202,7 +197,6 @@ def test_staff_actions_work_only_in_staff_chat(tmp_path):
         h = await Harness(make_config(), tmp_path).start()
         order = await h.place_order()
         await h.tap(f"o:a:{order['id']}:10")                                    # из лички клиента
-        await h.tap(f"o:a:{order['id']}:10", chat_id=MANAGER_A, chat_type="supergroup")
         await h.tap(f"o:a:{order['id']}:10", chat_id=-777, chat_type="supergroup")  # из чужой группы
         assert (await h.point.db.get_order(order["id"]))["status"] == "new"
         await h.text("/stop")
@@ -243,7 +237,7 @@ def test_client_can_cancel_before_and_after_accept(tmp_path):
         await h.tap(f"co:c:{second['id']}")
         assert (await h.point.db.get_order(second["id"]))["status"] == "cancelled"
         assert any("Готовить не нужно" in text for text in h.session.sent_to(STAFF_A))
-        assert any("Клиент отменил" in text for text in h.session.sent_to(MANAGER_A))
+        assert any("Клиент отменил" in text for text in h.session.sent_to(STAFF_A))
         await h.stop()
 
     scenario(run())
@@ -284,7 +278,7 @@ def test_cancel_racing_with_accept_ends_cancelled(tmp_path):
         )
         # Отмена после принятия разрешена, так что в любом порядке итог один: заказ отменён.
         assert (await h.point.db.get_order(order["id"]))["status"] == "cancelled"
-        assert any("Клиент отменил" in text for text in h.session.sent_to(MANAGER_A))
+        assert any("Клиент отменил" in text for text in h.session.sent_to(STAFF_A))
         await h.stop()
 
     scenario(run())
@@ -319,8 +313,7 @@ def test_reminders_then_auto_cancel(tmp_path):
         saved = await h.point.db.get_order(order["id"])
         assert saved["status"] == "expired"
         assert "не успела подтвердить" in h.session.last_screen() and "Платить ничего не нужно" in h.session.last_screen()
-        assert "отменён автоматически" in h.session.last_in(MANAGER_A)
-        assert h.session.last_keyboard(STAFF_A) == []
+        assert "отменён автоматически" in h.session.sent_to(STAFF_A)[-1]
         # После автоотмены кнопка уже ничего не делает.
         await h.staff_tap(f"o:a:{order['id']}:10")
         assert (await h.point.db.get_order(order["id"]))["status"] == "expired"
@@ -461,51 +454,50 @@ def test_client_who_blocked_bot_does_not_stop_the_queue(tmp_path):
         await h.staff_tap(f"o:a:{order['id']}:10")
         assert (await h.point.db.get_order(order["id"]))["status"] == "accepted"
         assert await h.point.db.outbox_pending() == []
-        assert "принят (Петя)" in h.session.last_in(MANAGER_A)
         assert list(h.alerts._queue) == []
         await h.stop()
 
     scenario(run())
 
 
-def test_manager_chat_broken_alerts_developer_and_keeps_copies(tmp_path):
-    """Копии заказов — это контроль кассы, терять их нельзя, даже если чат менеджера недоступен."""
+def test_staff_chat_broken_alerts_developer_and_keeps_messages(tmp_path):
+    """Запись об отказе — это контроль кассы, терять её нельзя, даже если чат недоступен."""
 
     async def run():
-        broken = {"on": True}
+        broken = {"on": False}
 
         def fail(method):
-            if broken["on"] and isinstance(method, SendMessage) and method.chat_id == MANAGER_A:
+            if broken["on"] and isinstance(method, SendMessage) and method.chat_id == STAFF_A:
                 return TelegramForbiddenError(method=method, message="Forbidden: bot was kicked")
 
         h = await Harness(make_config(), tmp_path, FakeSession(fail=fail)).start()
         order = await h.place_order()
-        assert "отправлен" in h.session.last_screen()  # заказу клиента это не мешает
-        await h.staff_tap(f"o:a:{order['id']}:10")
-        assert any("чат менеджера" in text for text in h.alerts._queue)
-        assert len(await h.point.db.outbox_pending()) == 2
+        broken["on"] = True
+        await h.staff_tap(f"o:x:{order['id']}:busy:new")
+        assert any("чат сотрудников" in text for text in h.alerts._queue)
+        assert len(await h.point.db.outbox_pending()) == 1
 
         broken["on"] = False
         await h.maintenance()
-        sent = h.session.sent_to(MANAGER_A)
-        assert "Копия заказа" in sent[0] and "принят" in sent[1]  # порядок сохранён
+        assert "Отказ по заказу" in h.session.sent_to(STAFF_A)[-1]
+        assert await h.point.db.outbox_pending() == []
         await h.stop()
 
     scenario(run())
 
 
-def test_broken_manager_chat_never_delays_clients(tmp_path):
-    """Настоящий риск: сотни застрявших сообщений менеджеру не должны останавливать сообщения клиентам."""
+def test_stuck_staff_messages_never_delay_clients(tmp_path):
+    """Настоящий риск: сотни застрявших сообщений в чат не должны останавливать сообщения клиентам."""
 
     async def run():
         def fail(method):
-            if isinstance(method, SendMessage) and method.chat_id == MANAGER_A:
+            if isinstance(method, SendMessage) and method.text.startswith("застряло"):
                 return TelegramForbiddenError(method=method, message="Forbidden: bot was kicked")
 
         h = await Harness(make_config(), tmp_path, FakeSession(fail=fail)).start()
         order = await h.place_order()
         now = h.point.timestamp()
-        await h.point.db.enqueue([to_manager(order, f"застряло {n}") for n in range(300)], now)
+        await h.point.db.enqueue([to_staff(order, f"застряло {n}") for n in range(300)], now)
         await h.staff_tap(f"o:a:{order['id']}:10")
         assert any("принят!" in text for text in h.session.screens())
         await h.stop()
@@ -513,15 +505,17 @@ def test_broken_manager_chat_never_delays_clients(tmp_path):
     scenario(run())
 
 
-def test_manager_update_replies_to_order_copy(tmp_path):
+def test_important_events_reply_to_order_with_sound(tmp_path):
+    """Правка сообщения не даёт уведомления, поэтому о важном менеджер узнаёт новым сообщением."""
+
     async def run():
         h = await Harness(make_config(), tmp_path).start()
         order = await h.place_order()
-        await h.staff_tap(f"o:a:{order['id']}:10")
+        await h.staff_tap(f"o:x:{order['id']}:busy:new")
         saved = await h.point.db.get_order(order["id"])
-        update = [m for m in h.session.requests if isinstance(m, SendMessage) and m.chat_id == MANAGER_A][-1]
-        assert update.reply_parameters.message_id == saved["manager_message_id"]
-        assert update.disable_notification is True  # рабочее событие, не будим звуком
+        update = [m for m in h.session.requests if isinstance(m, SendMessage) and m.chat_id == STAFF_A][-1]
+        assert update.reply_parameters.message_id == saved["staff_message_id"]
+        assert not update.disable_notification
         await h.stop()
 
     scenario(run())
@@ -576,6 +570,147 @@ def test_order_text_keeps_customer_text_plain(tmp_path):
         order = await h.place_order(name="<b>Вася</b>")
         text = order_text(h.point, await h.point.db.get_order(order["id"]))
         assert "<b>Вася</b>" in text
+        await h.stop()
+
+    scenario(run())
+
+
+def test_buttons_keep_working_after_group_becomes_supergroup(tmp_path):
+    """Найдено в настоящем Telegram: после смены id кнопки старых заказов переставали работать."""
+    new_id = -100555
+
+    async def run():
+        h = await Harness(make_config(), tmp_path).start()
+        order = await h.place_order()
+        await h.point.apply_chat_migration(new_id)
+
+        # Нажатие на старом сообщении (старый id группы) работает.
+        await h.staff_tap(f"o:a:{order['id']}:10")
+        assert (await h.point.db.get_order(order["id"]))["status"] == "accepted"
+        # И из новой супергруппы тоже.
+        await h.tap(f"o:r:{order['id']}", chat_id=new_id, chat_type="supergroup", user_id=500, name="Петя")
+        assert (await h.point.db.get_order(order["id"]))["status"] == "ready"
+        # А из посторонней группы — нет.
+        await h.tap(f"o:n:{order['id']}", chat_id=-777, chat_type="supergroup", user_id=500)
+        assert (await h.point.db.get_order(order["id"]))["status"] == "ready"
+        await h.stop()
+
+    scenario(run())
+
+
+def test_migration_service_message_is_noticed_immediately(tmp_path):
+    """Telegram присылает в группу служебное сообщение о смене id: бот узнаёт о ней сразу."""
+    from aiogram.types import Chat, Message, Update, User
+
+    async def run():
+        h = await Harness(make_config(), tmp_path).start()
+        update = Update(
+            update_id=99,
+            message=Message(
+                message_id=5, date=0, chat=Chat(id=STAFF_A, type="group"),
+                from_user=User(id=500, is_bot=False, first_name="Давид"), migrate_to_chat_id=-100777,
+            ),
+        )
+        await h.dispatcher.feed_update(h.bot, update)
+        assert await h.point.staff_chat_id() == -100777
+        assert any("сменил id" in text for text in h.alerts._queue)
+
+        # Повторное известие о той же смене не шумит.
+        h.alerts._queue.clear()
+        await h.point.apply_chat_migration(-100777)
+        assert list(h.alerts._queue) == []
+        await h.stop()
+
+    scenario(run())
+
+
+def test_order_message_is_refreshed_in_old_chat_after_migration(tmp_path):
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import EditMessageText
+
+    new_id = -100555
+
+    async def run():
+        def fail(method):
+            if isinstance(method, EditMessageText) and method.chat_id == new_id:
+                return TelegramBadRequest(method=method, message="Bad Request: message to edit not found")
+
+        h = await Harness(make_config(), tmp_path, FakeSession(fail=fail)).start()
+        order = await h.place_order()
+        await h.point.apply_chat_migration(new_id)
+        await h.staff_tap(f"o:a:{order['id']}:10")
+        edits = [m for m in h.session.requests if isinstance(m, EditMessageText) and m.chat_id == STAFF_A]
+        assert edits and "Принят" in edits[-1].text
+        await h.stop()
+
+    scenario(run())
+
+
+def test_open_orders_are_reposted_after_group_migration(tmp_path):
+    """Найдено в настоящем Telegram: нажатия под сообщениями старой группы боту вообще не приходят.
+
+    Поэтому после смены id бот присылает незакрытые заказы в новую группу со свежими кнопками.
+    """
+    new_id = -100555
+
+    async def run():
+        h = await Harness(make_config(limits=Limits(max_active_orders=5)), tmp_path).start()
+        waiting = await h.place_order()
+        accepted = await h.place_order()
+        await h.staff_tap(f"o:a:{accepted['id']}:10")
+        cancelled = await h.place_order()
+        await h.tap(f"co:c:{cancelled['id']}")
+
+        await h.point.apply_chat_migration(new_id)
+        await h.maintenance()
+        reposted = h.session.sent_to(new_id)
+        assert "кнопки под старыми сообщениями перестали работать" in reposted[0]
+        assert len(reposted) == 3  # пояснение и два незакрытых заказа, отменённый не нужен
+        assert f"№{waiting['id']}" in reposted[1] and f"№{accepted['id']}" in reposted[2]
+
+        # Новые кнопки работают, а сообщение заказа теперь ссылается на новое.
+        new_message_id = (await h.point.db.get_order(waiting["id"]))["staff_message_id"]
+        assert new_message_id != waiting["staff_message_id"]
+        await h.tap(f"o:a:{waiting['id']}:15", chat_id=new_id, chat_type="supergroup", user_id=500, name="Петя")
+        assert (await h.point.db.get_order(waiting["id"]))["status"] == "accepted"
+
+        # Второй проход ничего не присылает повторно.
+        await h.maintenance()
+        assert len([t for t in h.session.sent_to(new_id) if "перестали работать" in t]) == 1
+        await h.stop()
+
+    scenario(run())
+
+
+def test_repost_retries_if_network_fails(tmp_path):
+    new_id = -100555
+
+    async def run():
+        down = {"on": True}
+
+        def fail(method):
+            if down["on"] and isinstance(method, SendMessage) and method.chat_id == new_id:
+                return TelegramNetworkError(method=method, message="нет сети")
+
+        h = await Harness(make_config(), tmp_path, FakeSession(fail=fail)).start()
+        await h.place_order()
+        await h.point.apply_chat_migration(new_id)
+        await h.maintenance()
+        assert h.session.sent_to(new_id) == []
+        down["on"] = False
+        await h.maintenance()
+        assert len(h.session.sent_to(new_id)) == 2
+        await h.stop()
+
+    scenario(run())
+
+
+def test_no_repost_message_when_nothing_is_open(tmp_path):
+    async def run():
+        h = await Harness(make_config(), tmp_path).start()
+        await h.point.apply_chat_migration(-100555)
+        await h.maintenance()
+        assert h.session.sent_to(-100555) == []
         await h.stop()
 
     scenario(run())

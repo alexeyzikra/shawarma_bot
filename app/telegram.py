@@ -81,8 +81,8 @@ async def show(callback: CallbackQuery, text: str, reply_markup: InlineKeyboardM
     await callback.bot.send_message(callback.from_user.id, text, reply_markup=reply_markup)
 
 
-async def show_keyboard(callback: CallbackQuery, reply_markup: InlineKeyboardMarkup) -> None:
-    """Меняет только кнопки под сообщением."""
+async def show_keyboard(callback: CallbackQuery, reply_markup: InlineKeyboardMarkup | None) -> None:
+    """Меняет только кнопки под сообщением. None убирает их."""
     if not isinstance(callback.message, Message):
         return
     try:

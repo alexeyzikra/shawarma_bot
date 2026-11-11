@@ -23,64 +23,49 @@ from app.point import Point
 CLIENT_MESSAGE_MAX_AGE = 3600
 
 
+def _markup_json(markup: InlineKeyboardMarkup | None) -> str | None:
+    return markup.model_dump_json(exclude_none=True) if markup else None
+
+
 def to_client(order: dict, text: str, markup: InlineKeyboardMarkup | None = None) -> dict:
     return {
         "target": "client",
         "chat_id": order["user_id"],
         "order_id": order["id"],
         "text": text,
-        "markup": markup.model_dump_json(exclude_none=True) if markup else None,
+        "markup": _markup_json(markup),
     }
 
 
 def to_staff(order: dict | None, text: str, markup: InlineKeyboardMarkup | None = None) -> dict:
+    """Новое сообщение в чат сотрудников. Если оно о заказе, то идёт ответом на него.
+
+    Менеджер сидит в этом же чате. Обычная смена статуса только правит сообщение заказа
+    и не даёт уведомления, поэтому отказы, неявки и отмены отправляем новыми сообщениями.
+    """
     return {
         "target": "staff",
         "order_id": order["id"] if order else None,
         "text": text,
-        "markup": markup.model_dump_json(exclude_none=True) if markup else None,
-    }
-
-
-def to_manager(
-    order: dict | None,
-    text: str,
-    silent: bool = False,
-    kind: str = "",
-    markup: InlineKeyboardMarkup | None = None,
-) -> dict:
-    """Рабочие события идут без звука, а отказы и неявки со звуком: на них менеджер должен взглянуть."""
-    return {
-        "target": "manager",
-        "order_id": order["id"] if order else None,
-        "text": text,
-        "silent": silent,
-        "kind": kind,
-        "markup": markup.model_dump_json(exclude_none=True) if markup else None,
+        "markup": _markup_json(markup),
     }
 
 
 async def _send(point: Point, bot: Bot, row: dict):
-    """Отправляет одно сообщение очереди в нужный чат, по возможности ответом на заказ."""
+    """Отправляет одно сообщение очереди в нужный чат."""
     kwargs = {}
     if row["markup"]:
         kwargs["reply_markup"] = InlineKeyboardMarkup.model_validate_json(row["markup"])
-    if row["silent"]:
-        kwargs["disable_notification"] = True
-
-    reply_to = None
     if row["target"] == "client":
-        chat_id = row["chat_id"]
-    else:
-        configured = point.config.staff_chat_id if row["target"] == "staff" else point.config.manager_chat_id
-        chat_id = await point.resolved_chat(configured)
-        if row["order_id"] and row["kind"] != "manager_copy":
-            order = await point.db.get_order(row["order_id"])
-            if order:
-                reply_to = order["staff_message_id"] if row["target"] == "staff" else order["manager_message_id"]
-    if reply_to:
-        kwargs["reply_parameters"] = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
-    return await bot.send_message(chat_id, row["text"], **kwargs)
+        return await bot.send_message(row["chat_id"], row["text"], **kwargs)
+
+    if row["order_id"]:
+        order = await point.db.get_order(row["order_id"])
+        if order and order["staff_message_id"]:
+            kwargs["reply_parameters"] = ReplyParameters(
+                message_id=order["staff_message_id"], allow_sending_without_reply=True
+            )
+    return await bot.send_message(await point.staff_chat_id(), row["text"], **kwargs)
 
 
 async def flush_outbox(point: Point, bot: Bot) -> None:
@@ -97,10 +82,9 @@ async def flush_outbox(point: Point, bot: Bot) -> None:
                 await point.db.outbox_delete(row["id"])
                 continue
             try:
-                message = await _send(point, bot, row)
+                await _send(point, bot, row)
             except TelegramMigrateToChat as error:
-                configured = point.config.staff_chat_id if row["target"] == "staff" else point.config.manager_chat_id
-                await point.apply_chat_migration(configured, error.migrate_to_chat_id)
+                await point.apply_chat_migration(error.migrate_to_chat_id)
                 stuck.add(place)  # в новый чат отправим при следующем проходе
             except (TelegramNetworkError, TelegramServerError) as error:
                 point.log.warning("Очередь сообщений ждёт: нет связи с Telegram: %s", error)
@@ -116,16 +100,13 @@ async def flush_outbox(point: Point, bot: Bot) -> None:
                 else:
                     stuck.add(place)
                     point.alerts.notify(
-                        f"🔴 {point.name} ({point.slug}): сообщения не доходят в чат "
-                        f"{'сотрудников' if row['target'] == 'staff' else 'менеджера'}: {error}",
-                        key=f"{point.slug}:outbox:{row['target']}",
+                        f"🔴 {point.name} ({point.slug}): сообщения не доходят в чат сотрудников: {error}",
+                        key=f"{point.slug}:outbox",
                     )
             except TelegramAPIError as error:
                 stuck.add(place)
                 point.log.error("Сообщение из очереди не отправлено: %s", error)
             else:
-                if row["kind"] == "manager_copy":
-                    await point.db.set_manager_message(row["order_id"], message.message_id)
                 await point.db.outbox_delete(row["id"])
                 if row["target"] != "client":
-                    point.alerts.forget(f"{point.slug}:outbox:{row['target']}")
+                    point.alerts.forget(f"{point.slug}:outbox")

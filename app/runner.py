@@ -31,11 +31,11 @@ from aiogram.methods import GetUpdates
 from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery
 
 from app.alerts import Alerts
-from app.config import PointConfig, base_dir, config_warnings, load_points, load_settings
+from app.config import PointConfig, base_dir, load_points, load_settings
 from app.db import Database
 from app.handlers.client import build_client_router
 from app.handlers.errors import on_error
-from app.handlers.manager import build_manager_router
+from app.handlers.reports import build_reports_router
 from app.handlers.staff import build_staff_router
 from app.heartbeat import heartbeat
 from app.logs import mask_tokens
@@ -133,10 +133,10 @@ def build_dispatcher(point: Point) -> tuple[Dispatcher, InFlight]:
     inflight = InFlight()
     dispatcher.update.outer_middleware(inflight)
     dispatcher.errors.register(on_error)
-    # Порядок важен: сначала служебные чаты, потом клиент. Сообщение из чужого чата
+    # Порядок важен: сначала чат сотрудников, потом клиент. Сообщение из чужого чата
     # не подойдёт первым двум наборам и дойдёт до клиентского, который работает только в личке.
     dispatcher.include_router(build_staff_router())
-    dispatcher.include_router(build_manager_router())
+    dispatcher.include_router(build_reports_router())
     dispatcher.include_router(build_client_router())
     dispatcher.include_router(build_fallback_router())
     return dispatcher, inflight
@@ -153,39 +153,30 @@ def build_fallback_router() -> Router:
     return router
 
 
-async def _check_chat(point: Point, bot: Bot, configured_id: int, role: str) -> None:
-    """Проверяет, что бот видит чат. Лучше узнать сейчас, чем при первом заказе.
+async def check_staff_chat(point: Point, bot: Bot) -> None:
+    """Проверяет, что бот видит чат сотрудников. Лучше узнать сейчас, чем при первом заказе.
 
-    В группе спрашиваем число участников: ответ простой, разбирать в нём нечего.
-    Если бот не в чате, Telegram вернёт ошибку. Сама проверка необязательна,
-    поэтому никакой её сбой не должен останавливать приём заказов.
+    Спрашиваем число участников: ответ простой, разбирать в нём нечего. Если бот
+    не в чате, Telegram вернёт ошибку. Сама проверка необязательна, поэтому
+    никакой её сбой не должен останавливать приём заказов.
     """
-    key = f"{point.slug}:chat:{role}"
+    key = f"{point.slug}:staff_chat"
     try:
-        chat_id = await point.resolved_chat(configured_id)
-        if chat_id > 0:  # личная переписка, например владелец без отдельной группы
-            await bot.get_chat(chat_id)
-        else:
-            await bot.get_chat_member_count(chat_id)
+        await bot.get_chat_member_count(await point.staff_chat_id())
     except TelegramMigrateToChat as error:
-        await point.apply_chat_migration(configured_id, error.migrate_to_chat_id)
+        await point.apply_chat_migration(error.migrate_to_chat_id)
     except (TelegramNetworkError, TelegramServerError):
         pass  # временный сбой связи ничего не говорит о чате, им займётся сторож
     except TelegramAPIError as error:
-        consequence = "заказы не дойдут" if role == "сотрудников" else "копии заказов не дойдут"
         point.alerts.notify(
-            f"🔴 {point.name} ({point.slug}): бот не видит чат {role}, {consequence}! {describe_error(error)}",
+            f"🔴 {point.name} ({point.slug}): бот не видит чат сотрудников, заказы не дойдут! "
+            f"{describe_error(error)}",
             key=key,
         )
     except Exception as error:  # noqa: BLE001 - необязательная проверка не должна мешать работе
-        point.log.warning("Не удалось проверить чат %s: %s", role, describe_error(error))
+        point.log.warning("Не удалось проверить чат сотрудников: %s", describe_error(error))
     else:
         point.alerts.forget(key)
-
-
-async def check_chats(point: Point, bot: Bot) -> None:
-    await _check_chat(point, bot, point.config.staff_chat_id, "сотрудников")
-    await _check_chat(point, bot, point.config.manager_chat_id, "менеджера")
 
 
 async def prepare_bot(point: Point, bot: Bot) -> None:
@@ -200,25 +191,19 @@ async def prepare_bot(point: Point, bot: Bot) -> None:
         # Важно: drop_pending_updates=False. С True все нажатия, сделанные пока
         # бот был выключен, молча удалялись бы при каждом перезапуске.
         await bot.delete_webhook(drop_pending_updates=False)
-        # В служебных чатах подсказка показывает их собственные команды.
+        # В чате сотрудников подсказка показывает его собственные команды.
         await bot.set_my_commands(
             [
                 BotCommand(command="stop", description="Стоп-лист: что закончилось"),
+                BotCommand(command="stats", description="Статистика за 7 дней"),
+                BotCommand(command="blocked", description="Заблокированные клиенты"),
                 BotCommand(command="help", description="Как работать с заказами"),
             ],
             scope=BotCommandScopeChat(chat_id=await point.staff_chat_id()),
         )
-        await bot.set_my_commands(
-            [
-                BotCommand(command="stats", description="Статистика за 7 дней"),
-                BotCommand(command="blocked", description="Заблокированные клиенты"),
-                BotCommand(command="help", description="Что сюда приходит"),
-            ],
-            scope=BotCommandScopeChat(chat_id=await point.manager_chat_id()),
-        )
     except Exception as error:  # noqa: BLE001 - без подсказки команд заказы всё равно принимаются
         point.log.warning("Подготовка бота прошла не полностью: %s", describe_error(error))
-    await check_chats(point, bot)
+    await check_staff_chat(point, bot)
 
 
 async def watchdog(point: Point, bot: Bot, health: PollHealth, timing: Timing) -> None:
@@ -241,7 +226,7 @@ async def watchdog(point: Point, bot: Bot, health: PollHealth, timing: Timing) -
 
         if now - last_staff_check >= timing.staff_check_every:
             last_staff_check = now
-            await check_chats(point, bot)
+            await check_staff_chat(point, bot)
 
 
 async def run_bot_once(point: Point, bot_factory, stop: asyncio.Event, timing: Timing) -> None:
@@ -381,7 +366,6 @@ async def run_all() -> int:
     summary = [f"🚀 Бот запущен. Работает точек: {len(configs)}"]
     summary += [f"• {config.name} ({config.slug})" for config in configs]
     summary += [f"🔴 Пропущена {slug}: {error}" for slug, error in config_errors.items()]
-    summary += [f"⚠️ {warning}" for warning in config_warnings(configs)]
     alerts.notify("\n".join(summary))
 
     stop = asyncio.Event()

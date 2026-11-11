@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import json
 import shutil
 import signal
 import sqlite3
@@ -22,7 +23,6 @@ from tests.helpers import token
 ROOT = Path(__file__).resolve().parent.parent
 ALPHA, BETA, REVOKED, ALERT = token(1), token(2), token(3), token(4)
 STAFF_ALPHA, STAFF_BETA = -1001, -1002
-MANAGER_BETA = STAFF_BETA - 1000
 CLIENT = 777
 
 
@@ -122,6 +122,12 @@ class FakeTelegramServer:
         return web.json_response({"ok": True, "result": result})
 
 
+def buttons_of(messages: list[dict]) -> str:
+    """Подписи всех кнопок. В запросе они закодированы, поэтому просто искать текст нельзя."""
+    keyboards = [json.loads(message["reply_markup"]) for message in messages if message.get("reply_markup")]
+    return " ".join(button["text"] for keyboard in keyboards for row in keyboard["inline_keyboard"] for button in row)
+
+
 def make_home(tmp_path: Path) -> Path:
     home = tmp_path / "home"
     points = home / "points"
@@ -132,7 +138,7 @@ def make_home(tmp_path: Path) -> Path:
         directory = points / slug
         directory.mkdir()
         (directory / "point.toml").write_text(
-            f'name = "{name}"\ntoken = "{bot_token}"\nstaff_chat_id = {staff}\nmanager_chat_id = {staff - 1000}\n'
+            f'name = "{name}"\ntoken = "{bot_token}"\nstaff_chat_id = {staff}\n'
             f'[hours]\ndefault = "00:00-24:00"\n',
             encoding="utf-8",
         )
@@ -225,17 +231,12 @@ def test_real_process_end_to_end(tmp_path):
             assert "parse_mode" not in staff_message
             assert "o:a:1:15" in staff_message["reply_markup"]
             assert server.sent(ALPHA, STAFF_ALPHA) == []
-            await wait_for(lambda: server.sent(BETA, MANAGER_BETA), "копию заказа менеджеру")
-            assert "Копия заказа" in server.sent(BETA, MANAGER_BETA)[0]["text"]
 
             # 4а. Весь путь заказа по настоящему HTTP: кнопки, ответы, очередь сообщений.
             server.push_tap(BETA, "o:a:1:15", STAFF_BETA, "supergroup")
             await wait_for(lambda: "принят!" in str(server.sent(BETA, CLIENT)), "сообщение клиенту о принятии")
             accepted = next(p for p in server.sent(BETA, CLIENT) if "принят!" in p["text"])
             assert "co:c:1" in accepted["reply_markup"]  # кнопка отмены из очереди сообщений дошла целой
-            await wait_for(lambda: len(server.sent(BETA, MANAGER_BETA)) == 2, "обновление менеджеру")
-            update = server.sent(BETA, MANAGER_BETA)[1]
-            assert "message_id" in update["reply_parameters"] and update["disable_notification"] in ("true", "True")
             server.push_tap(BETA, "o:r:1", STAFF_BETA, "supergroup")
             await wait_for(lambda: "можно забирать" in str(server.sent(BETA, CLIENT)), "сообщение о готовности")
 
@@ -243,36 +244,54 @@ def test_real_process_end_to_end(tmp_path):
             server.push_text(BETA, "/stop", STAFF_BETA, "supergroup")
             await wait_for(lambda: "в стоп-листе" in str(server.sent(BETA, STAFF_BETA)), "экран стоп-листа")
             server.push_tap(BETA, "st:d:2", STAFF_BETA, "supergroup")
-            await wait_for(lambda: "В стоп-лист: Лимонад" in str(server.sent(BETA, MANAGER_BETA)), "запись о стопе")
-            server.push_text(BETA, "/stats", MANAGER_BETA, "supergroup")
-            await wait_for(lambda: "Заказов через бота: 1" in str(server.sent(BETA, MANAGER_BETA)), "статистику")
+            await wait_for(lambda: "🚫 Лимонад" in buttons_of(server.sent(BETA, STAFF_BETA)), "позицию в стопе")
+            server.push_text(BETA, "/stats", STAFF_BETA, "supergroup")
+            await wait_for(lambda: "Заказов через бота: 1" in str(server.sent(BETA, STAFF_BETA)), "статистику")
 
-            # У каждого служебного чата своя подсказка команд.
+            # 4в. Важное событие: новое сообщение ответом на заказ, из очереди через настоящий HTTP.
+            server.push_tap(ALPHA, "dish:2")
+            server.push_tap(ALPHA, "checkout")
+            await wait_for(lambda: "Как вас зовут" in str(server.sent(ALPHA)), "вопрос об имени в Альфе")
+            server.push_text(ALPHA, "Тест")
+            await wait_for(lambda: "Через сколько" in str(server.sent(ALPHA)), "вопрос о времени в Альфе")
+            server.push_text(ALPHA, "10")
+            await wait_for(lambda: "Проверьте заказ" in str(server.sent(ALPHA)), "подтверждение в Альфе")
+            server.push_tap(ALPHA, "confirm")
+            await wait_for(lambda: server.sent(ALPHA, STAFF_ALPHA), "заказ в чате Альфы")
+            server.push_tap(ALPHA, "o:x:1:busy:new", STAFF_ALPHA, "supergroup")
+            await wait_for(lambda: "Отказ по заказу" in str(server.sent(ALPHA, STAFF_ALPHA)), "запись об отказе")
+            note = next(p for p in server.sent(ALPHA, STAFF_ALPHA) if "Отказ по заказу" in p["text"])
+            assert "message_id" in note["reply_parameters"] and "disable_notification" not in note
+
+            def alpha_count(text: str) -> int:
+                """Сколько раз клиент Альфы видел этот текст: второй заказ повторяет те же экраны."""
+                return sum(text in p["text"] for p in server.sent(ALPHA, CLIENT))
+
+            # У чата сотрудников своя подсказка команд.
             scopes = [p.get("scope", "") for p in server.method_calls(BETA, "setMyCommands")]
-            assert any(str(STAFF_BETA) in scope for scope in scopes) and any(str(MANAGER_BETA) in scope for scope in scopes)
+            assert any(str(STAFF_BETA) in scope for scope in scopes)
 
             # 5. Клиент Альфы на полпути. Обычная остановка завершается чисто.
             server.push_tap(ALPHA, "dish:2")
             server.push_tap(ALPHA, "checkout")
-            await wait_for(lambda: "Как вас зовут" in str(server.sent(ALPHA)), "вопрос об имени в Альфе")
+            await wait_for(lambda: alpha_count("Как вас зовут") == 2, "второй вопрос об имени в Альфе")
             await asyncio.sleep(0.5)  # чтобы подтверждение получения дошло до Telegram
             assert await app.stop() == 0
 
             # 6. Пока бот выключен, клиент продолжает писать.
             server.push_text(ALPHA, "Маша")
             await app.start()
-            await wait_for(lambda: "Через сколько" in str(server.sent(ALPHA)), "обработку сообщения за время простоя")
+            await wait_for(lambda: alpha_count("Через сколько") == 2, "обработку сообщения за время простоя")
 
             # 7. Аварийное убийство процесса (как при отключении питания): данные на месте.
             await asyncio.sleep(0.5)
             assert await app.stop(signal.SIGKILL) == -signal.SIGKILL
             server.push_text(ALPHA, "15")
             await app.start()
-            await wait_for(lambda: "Проверьте заказ" in str(server.sent(ALPHA)), "экран подтверждения после падения")
+            await wait_for(lambda: alpha_count("Проверьте заказ") == 2, "экран подтверждения после падения")
             server.push_tap(ALPHA, "confirm")
-            await wait_for(lambda: server.sent(ALPHA, STAFF_ALPHA), "заказ в чате Альфы")
-            assert "Маша" in server.sent(ALPHA, STAFF_ALPHA)[0]["text"]
-            await wait_for(lambda: "отправлен" in str(server.sent(ALPHA, None)), "подтверждение клиенту")
+            await wait_for(lambda: "Маша" in str(server.sent(ALPHA, STAFF_ALPHA)), "второй заказ в чате Альфы")
+            await wait_for(lambda: alpha_count("Заказ №2 отправлен") == 1, "подтверждение клиенту")
             await asyncio.sleep(0.5)
             assert await app.stop() == 0
         finally:
@@ -282,7 +301,7 @@ def test_real_process_end_to_end(tmp_path):
             await server.stop()
 
         # 8. Данные лежат в разных файлах и не смешались.
-        assert count_orders(home / "data" / "alpha.db") == [("Маша", 300, "new")]
+        assert count_orders(home / "data" / "alpha.db") == [("Тест", 300, "declined"), ("Маша", 300, "new")]
         assert count_orders(home / "data" / "beta.db") == [("Вася <3", 300, "ready")]
         assert not (home / "data" / "broken.db").exists()
 
@@ -315,6 +334,7 @@ def test_check_and_chats_commands(tmp_path):
             result = await asyncio.to_thread(run_cli, home, server.url, "check")
             assert result.returncode == 1
             assert "broken" in result.stdout and "revoked" in result.stdout
+            assert "Токен неверный или отозван" in result.stdout
             assert "alpha" in result.stdout and "-1001" in result.stdout
             assert ALPHA not in result.stdout and REVOKED not in result.stdout
 
