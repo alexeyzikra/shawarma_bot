@@ -148,7 +148,7 @@ async def finish_selection(
 ) -> None:
     """Показывает экран добавок или сразу кладёт блюдо в корзину, если добавок в категории нет."""
     dish = point.menu.dishes[dish_id]
-    if point.menu.categories[dish.category].allows_extras and point.menu.extras:
+    if point.menu.extras_for(dish_id):
         await state.update_data(building={"dish_id": dish_id, "size_index": size_index, "extras": []})
         size = dish.sizes[size_index]
         title = dish.name + (f" ({size.label})" if size.label else "")
@@ -296,7 +296,11 @@ async def choose_size(callback: CallbackQuery, state: FSMContext, point: Point) 
 
 async def toggle_extra(callback: CallbackQuery, state: FSMContext, point: Point) -> None:
     numbers = callback_ints(callback, 3)
-    if not numbers or not valid_position(point, numbers[0], numbers[1]) or numbers[2] not in point.menu.extras:
+    if (
+        not numbers
+        or not valid_position(point, numbers[0], numbers[1])
+        or not point.menu.extra_allowed(numbers[0], numbers[2])
+    ):
         await show_menu_changed(callback, state, point)
         return
     dish_id, size_index, extra_id = numbers
@@ -331,7 +335,7 @@ async def finish_extras(callback: CallbackQuery, state: FSMContext, point: Point
     data = await state.get_data()
     building = data.get("building") or {}
     same_dish = building.get("dish_id") == dish_id and building.get("size_index") == size_index
-    extras = [e for e in building.get("extras", []) if e in point.menu.extras] if same_dish else []
+    extras = [e for e in building.get("extras", []) if point.menu.extra_allowed(dish_id, e)] if same_dish else []
     label = await add_cart_line(state, point, dish_id, size_index, extras)
     await state.update_data(building=None)
 

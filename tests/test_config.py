@@ -173,6 +173,10 @@ def menu_with(**changes):
         menu_with(dish=[{"id": 1, "category": "shaurma", "name": "x", "sizes": [{"label": "", "price": "10"}]}]),
         menu_with(extra=[{"id": n, "name": "x", "price": 1} for n in range(100, 125)]),  # не влезает в кнопку
         menu_with(unexpected=[1]),
+        menu_with(category=[{"id": "shaurma", "title": "Шаурма", "extras": [1, 99]}, MENU_A["category"][1]]),
+        menu_with(category=[{"id": "shaurma", "title": "Шаурма", "extras": [1, 1]}, MENU_A["category"][1]]),
+        menu_with(category=[{"id": "shaurma", "title": "Шаурма", "extras": "да"}, MENU_A["category"][1]]),
+        menu_with(category=[{"id": "shaurma", "title": "Шаурма", "extras": [True]}, MENU_A["category"][1]]),
         menu_with(
             category=[{"id": "к" * 40, "title": "x"}],
             dish=[{"id": 1, "category": "к" * 40, "name": "x", "sizes": [{"label": "", "price": 1}]}],
@@ -182,6 +186,56 @@ def menu_with(**changes):
 def test_bad_menus_are_rejected_at_startup(raw):
     with pytest.raises(ConfigError):
         parse_menu(raw)
+
+
+# Например: грибы к шаурме и к блинам стоят по-разному, у бургеров своя добавка.
+MENU_SPLIT_EXTRAS = {
+    "category": [
+        {"id": "shaurma", "title": "Шаурма", "extras": [1, 2]},
+        {"id": "bliny", "title": "Блины", "extras": [3]},
+        {"id": "burgers", "title": "Бургеры", "extras": [4]},
+        {"id": "drinks", "title": "Напитки"},
+    ],
+    "dish": [
+        {"id": 1, "category": "shaurma", "name": "Стандарт", "sizes": [{"label": "", "price": 15}]},
+        {"id": 2, "category": "bliny", "name": "С курицей", "sizes": [{"label": "", "price": 8.5}]},
+        {"id": 3, "category": "burgers", "name": "Нью-Йорк", "sizes": [{"label": "", "price": 14}]},
+        {"id": 4, "category": "drinks", "name": "Чай", "sizes": [{"label": "", "price": 2}]},
+    ],
+    "extra": [
+        {"id": 1, "name": "Сыр", "price": 1.8},
+        {"id": 2, "name": "Грибы", "price": 1.8},
+        {"id": 3, "name": "Грибы", "price": 1.3},
+        {"id": 4, "name": "Двойной чеддер", "price": 1.3},
+    ],
+}
+
+
+def test_each_category_has_its_own_extras():
+    menu = parse_menu(MENU_SPLIT_EXTRAS)
+    assert [e.id for e in menu.extras_for(1)] == [1, 2]
+    assert [e.id for e in menu.extras_for(2)] == [3]
+    assert [e.id for e in menu.extras_for(3)] == [4]
+    assert menu.extras_for(4) == []
+    assert menu.extra_allowed(1, 2) and not menu.extra_allowed(1, 3)
+    assert not menu.extra_allowed(999, 1)
+    # Грибы к блинам нельзя положить в корзину к шаурме, даже подделав кнопку.
+    assert clean_cart(menu, {"1:0:2": 1, "1:0:3": 1, "2:0:3": 1, "4:0:1": 1}) == {"1:0:2": 1, "2:0:3": 1}
+    assert cart_total(menu, {"2:0:3": 1}) == 850 + 130
+
+
+def test_same_named_extras_are_told_apart_for_staff():
+    menu = parse_menu(MENU_SPLIT_EXTRAS)
+    assert menu.extra_label(1) == "Сыр"
+    assert menu.extra_label(2) == "Грибы (Шаурма)"
+    assert menu.extra_label(3) == "Грибы (Блины)"
+
+
+def test_extras_true_still_means_all_extras():
+    """Старые меню с extras = true работают как раньше."""
+    menu = parse_menu(MENU_A)
+    assert [e.id for e in menu.extras_for(1)] == [1, 2]
+    assert menu.extras_for(3) == []
 
 
 # --- Деньги и корзина ---

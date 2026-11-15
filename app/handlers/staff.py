@@ -303,7 +303,12 @@ def stop_sizes_keyboard(point: Point, dish_id: int, stopped: set[str]) -> Inline
 
 def stop_extras_keyboard(point: Point, stopped: set[str]) -> InlineKeyboardMarkup:
     rows = [
-        [_button(f"{'🚫' if extra_item(extra.id) in stopped else '✅'} {extra.name}", f"st:e:{extra.id}")]
+        [
+            _button(
+                f"{'🚫' if extra_item(extra.id) in stopped else '✅'} {point.menu.extra_label(extra.id)}",
+                f"st:e:{extra.id}",
+            )
+        ]
         for extra in point.menu.extras.values()
     ]
     rows.append([_button("⬅️ Назад", "st:root")])

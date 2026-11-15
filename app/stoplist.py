@@ -56,7 +56,7 @@ def item_label(menu: Menu, item: str) -> str | None:
             size = dish.sizes[int(parts[2])]
             return f"{dish.name} ({size.label})" if size.label else dish.name
         if parts[0] == "extra":
-            return f"добавка {menu.extras[int(parts[1])].name}"
+            return f"добавка {menu.extra_label(int(parts[1]))}"
     except (KeyError, IndexError, ValueError):
         pass
     return None

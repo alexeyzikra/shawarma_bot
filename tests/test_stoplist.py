@@ -126,6 +126,23 @@ def test_extras_stop(tmp_path):
     scenario(run())
 
 
+def test_staff_tells_apart_same_named_extras(tmp_path):
+    from tests.test_config import MENU_SPLIT_EXTRAS
+
+    async def run():
+        h = await Harness(make_config(menu=MENU_SPLIT_EXTRAS), tmp_path).start()
+        await h.staff_tap("st:extras")
+        assert "✅ Грибы (Шаурма)" in h.session.buttons_text(STAFF_A)
+        await h.staff_tap("st:e:3")
+        assert "🚫 Грибы (Блины)" in h.session.buttons_text(STAFF_A)
+        assert "✅ Грибы (Шаурма)" in h.session.buttons_text(STAFF_A)
+        await h.tap("dish:2")
+        assert any("Грибы — нет в наличии" in b for b in h.session.buttons_text(777))
+        await h.stop()
+
+    scenario(run())
+
+
 def test_item_stopped_while_in_cart_is_caught_at_checkout(tmp_path):
     async def run():
         h = await Harness(make_config(), tmp_path).start()

@@ -45,7 +45,12 @@ class Extra:
 class Category:
     id: str
     title: str
-    allows_extras: bool
+    # Какие добавки можно выбрать к блюдам этой категории, в порядке показа клиенту.
+    extra_ids: tuple[int, ...] = ()
+
+    @property
+    def allows_extras(self) -> bool:
+        return bool(self.extra_ids)
 
 
 @dataclass(frozen=True)
@@ -56,6 +61,27 @@ class Menu:
 
     def dishes_in(self, category_id: str) -> list[Dish]:
         return [dish for dish in self.dishes.values() if dish.category == category_id]
+
+    def extras_for(self, dish_id: int) -> list[Extra]:
+        """Добавки, которые можно выбрать к этому блюду."""
+        category = self.categories[self.dishes[dish_id].category]
+        return [self.extras[extra_id] for extra_id in category.extra_ids]
+
+    def extra_allowed(self, dish_id: int, extra_id: int) -> bool:
+        dish = self.dishes.get(dish_id)
+        return dish is not None and extra_id in self.categories[dish.category].extra_ids
+
+    def extra_label(self, extra_id: int) -> str:
+        """Название добавки для персонала.
+
+        Если в меню две добавки с одним названием (грибы к шаурме за 1,80 и к блинам
+        за 1,30), в стоп-листе их иначе не различить: дописываем, к чему они.
+        """
+        extra = self.extras[extra_id]
+        if sum(other.name == extra.name for other in self.extras.values()) == 1:
+            return extra.name
+        where = [category.title for category in self.categories.values() if extra_id in category.extra_ids]
+        return f"{extra.name} ({', '.join(where)})" if where else extra.name
 
 
 def _to_kopecks(value, where: str) -> int:
@@ -85,6 +111,8 @@ def parse_menu(raw: dict) -> Menu:
     _check_keys(raw, {"category", "dish", "extra"}, "menu.toml")
 
     categories: dict[str, Category] = {}
+    # Добавки описаны в файле после категорий, поэтому сначала только запоминаем, что указано.
+    extras_setting: dict[str, object] = {}
     for item in raw.get("category", []):
         where = f"категория {item.get('id', '?')}"
         _check_keys(item, {"id", "title", "extras"}, where)
@@ -93,11 +121,8 @@ def parse_menu(raw: dict) -> Menu:
             raise ConfigError(f"{where}: в id нельзя использовать двоеточие")
         if category_id in categories:
             raise ConfigError(f"{where}: такой id уже есть")
-        categories[category_id] = Category(
-            id=category_id,
-            title=_require(item, "title", str, where),
-            allows_extras=bool(item.get("extras", False)),
-        )
+        categories[category_id] = Category(id=category_id, title=_require(item, "title", str, where))
+        extras_setting[category_id] = item.get("extras", False)
     if not categories:
         raise ConfigError("в меню нет ни одной категории")
 
@@ -143,9 +168,32 @@ def parse_menu(raw: dict) -> Menu:
             price=_to_kopecks(item.get("price"), where),
         )
 
+    for category_id, setting in extras_setting.items():
+        categories[category_id] = Category(
+            id=category_id,
+            title=categories[category_id].title,
+            extra_ids=_category_extras(setting, extras, f"категория {category_id}"),
+        )
+
     menu = Menu(categories=categories, dishes=dishes, extras=extras)
     _check_telegram_limits(menu)
     return menu
+
+
+def _category_extras(setting: object, extras: dict[int, Extra], where: str) -> tuple[int, ...]:
+    """Поле extras у категории: true — все добавки, false — никаких, [1, 2, 5] — только эти."""
+    if setting is True:
+        return tuple(extras)
+    if setting is False:
+        return ()
+    if not isinstance(setting, list) or not all(isinstance(x, int) and not isinstance(x, bool) for x in setting):
+        raise ConfigError(f"{where}: поле «extras» — это true, false или список id добавок, например [1, 2, 5]")
+    if len(set(setting)) != len(setting):
+        raise ConfigError(f"{where}: в «extras» добавка указана дважды")
+    unknown = [extra_id for extra_id in setting if extra_id not in extras]
+    if unknown:
+        raise ConfigError(f"{where}: в «extras» указаны добавки, которых нет в меню: {unknown}")
+    return tuple(setting)
 
 
 def _check_telegram_limits(menu: Menu) -> None:
@@ -158,9 +206,9 @@ def _check_telegram_limits(menu: Menu) -> None:
         if len(menu.dishes_in(category.id)) > MAX_DISHES_IN_CATEGORY:
             raise ConfigError(f"в категории «{category.id}» больше {MAX_DISHES_IN_CATEGORY} блюд")
 
-    all_extras = ",".join(str(extra_id) for extra_id in sorted(menu.extras))
     for dish in menu.dishes.values():
-        chosen = all_extras if menu.categories[dish.category].allows_extras else ""
+        # Худший случай: клиент выбрал все добавки категории.
+        chosen = ",".join(str(extra_id) for extra_id in sorted(menu.categories[dish.category].extra_ids))
         longest = f"remove:{dish.id}:{len(dish.sizes) - 1}:{chosen}"
         if len(longest.encode()) > MAX_CALLBACK_BYTES:
             raise ConfigError(

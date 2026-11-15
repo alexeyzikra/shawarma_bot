@@ -32,9 +32,7 @@ def is_valid_key(menu: Menu, key: str) -> bool:
     dish = menu.dishes.get(dish_id)
     if dish is None or not 0 <= size_index < len(dish.sizes):
         return False
-    if extra_ids and not menu.categories[dish.category].allows_extras:
-        return False
-    return all(extra_id in menu.extras for extra_id in extra_ids)
+    return all(menu.extra_allowed(dish_id, extra_id) for extra_id in extra_ids)
 
 
 def clean_cart(menu: Menu, cart: dict) -> dict:

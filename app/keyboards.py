@@ -68,7 +68,7 @@ def extras_keyboard(
     """Выбор добавок: нажатие включает или выключает добавку."""
     stopped = stopped or set()
     rows = []
-    for extra in menu.extras.values():
+    for extra in menu.extras_for(dish_id):
         if extra_item(extra.id) in stopped:
             text = f"🚫 {extra.name} — нет в наличии"
         else:

@@ -252,6 +252,28 @@ def test_extras_screen_of_another_dish_does_not_mix(tmp_path):
     scenario(run())
 
 
+def test_client_sees_only_extras_of_dish_category(tmp_path):
+    from tests.test_config import MENU_SPLIT_EXTRAS
+
+    async def run():
+        h = await Harness(make_config(menu=MENU_SPLIT_EXTRAS), tmp_path).start()
+        await h.tap("dish:2")                      # блин с курицей: размер один, сразу экран добавок
+        buttons = h.session.buttons_text(CLIENT_ID)
+        assert any("Грибы (+1,30" in b for b in buttons)
+        assert not any("Сыр" in b or "1,80" in b for b in buttons)
+        await h.tap("extra:2:0:2")                 # подделанная кнопка: грибы от шаурмы
+        await h.tap("extra:2:0:3")
+        await h.tap("extras_done:2:0")
+        await h.tap("cart")
+        screen = h.session.last_screen()
+        assert "С курицей + Грибы x1 — 9,80 руб." in screen
+        await h.tap("dish:4")                      # к напиткам добавок нет: сразу в корзину
+        assert any("Добавлено" in text for text in h.session.answers())
+        await h.stop()
+
+    scenario(run())
+
+
 def test_bot_always_answers_free_text(tmp_path):
     """Было: на обычный текст бот молчал."""
 
