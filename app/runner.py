@@ -369,13 +369,30 @@ async def run_all() -> int:
     alerts.notify("\n".join(summary))
 
     stop = asyncio.Event()
+    stopped_by: list[str] = []
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
+    reasons = {
+        signal.SIGINT: "нажали Ctrl+C",
+        signal.SIGTERM: "команда остановки от системы",
+        signal.SIGHUP: "закрыли окно терминала",
+    }
+
+    def request_stop(reason: str) -> None:
+        if not stopped_by:
+            stopped_by.append(reason)
+        stop.set()
+
+    for sig, reason in reasons.items():
+        loop.add_signal_handler(sig, request_stop, reason)
 
     beat = asyncio.create_task(heartbeat(settings, alerts, home), name="heartbeat")
     try:
         await run_points(configs, alerts, stop, home / "data")
+    except BaseException as error:
+        alerts.notify(f"🔴 Бот упал с ошибкой и остановлен: {describe_error(error)}")
+        raise
+    else:
+        alerts.notify(f"⏹ Бот остановлен ({stopped_by[0] if stopped_by else 'причина неизвестна'})")
     finally:
         beat.cancel()
         alerts_task.cancel()
