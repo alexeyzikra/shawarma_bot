@@ -11,11 +11,11 @@
 Нужен Python 3.11 или новее. На Ubuntu 24.04 подходит системный.
 
 ```bash
-python3 -m venv venv
+python3 -m venv .venv
 ```
 
 ```bash
-venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip install -r requirements.txt
 ```
 
 ```bash
@@ -39,13 +39,13 @@ cp settings.example.toml settings.toml
 5. Узнай id группы. Если бот запущен, сначала останови его:
 
    ```bash
-   venv/bin/python -m app chats novaya_tochka
+   .venv/bin/python -m app chats novaya_tochka
    ```
 
 6. Впиши id в `staff_chat_id`, вместе с минусом. Проверь настройки:
 
    ```bash
-   venv/bin/python -m app check
+   .venv/bin/python -m app check
    ```
 
 7. Перезапусти бота. Нажатия клиентов за время перезапуска не теряются.
@@ -63,7 +63,7 @@ rm data/novaya_tochka.db*
 Для проверки на своём компьютере (остановка: `Ctrl+C`):
 
 ```bash
-venv/bin/python -m app
+.venv/bin/python -m app
 ```
 
 На сервере запускай как службу: она стартует при включении и перезапускается при падении и зависании.
@@ -101,7 +101,7 @@ journalctl -u shawarma -f
 Одна копия вручную. Боты при этом могут работать:
 
 ```bash
-venv/bin/python -m app backup
+.venv/bin/python -m app backup
 ```
 
 Копия попадает в `backups/<дата>`: базы, настройки и токены. Копии старше 14 дней удаляются.
@@ -133,11 +133,11 @@ sudo systemctl enable --now shawarma-backup.timer
 Перед каждым обновлением запускай тесты: код общий, поэтому ошибка в нём затронет все точки сразу.
 
 ```bash
-venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pip install -r requirements-dev.txt
 ```
 
 ```bash
-venv/bin/python -m pytest tests -q
+.venv/bin/python -m pytest tests -q
 ```
 
 Как устроен код: `app/handlers/` — ответы на сообщения клиента, персонала и менеджера, `app/runner.py` — запуск точек

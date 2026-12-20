@@ -9,7 +9,7 @@ StartLimitIntervalSec=0
 Type=notify
 User=ПОЛЬЗОВАТЕЛЬ
 WorkingDirectory=ПАПКА_ПРОЕКТА
-ExecStart=ПАПКА_ПРОЕКТА/venv/bin/python -m app
+ExecStart=ПАПКА_ПРОЕКТА/.venv/bin/python -m app
 # Упал — запустить снова через 5 секунд, сколько бы раз это ни случилось.
 Restart=always
 RestartSec=5
