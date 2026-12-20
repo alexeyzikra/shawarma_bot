@@ -358,7 +358,7 @@ async def run_all() -> int:
     for slug, error in config_errors.items():
         log.error("Точка %s пропущена: %s", slug, error)
     if not configs and not config_errors:
-        log.error("В папке points/ нет ни одной точки. Как добавить точку, написано в README.md")
+        log.error("В папке points/ нет ни одной точки. Как добавить точку, написано в docs/установка.md")
 
     alerts = Alerts(settings)
     alerts_task = asyncio.create_task(alerts.run(), name="alerts")

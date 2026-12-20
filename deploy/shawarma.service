@@ -1,4 +1,4 @@
-# Автозапуск бота. Как установить, написано в README.md.
+# Автозапуск бота. Как установить, написано в docs/установка.md.
 [Unit]
 Description=Telegram-боты предзаказа
 After=network-online.target
