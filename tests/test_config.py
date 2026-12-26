@@ -117,6 +117,41 @@ def test_limits_and_timers_from_file(tmp_path):
     assert points[0].timers.remind_after == (2,) and points[0].timers.auto_cancel_after == 5
 
 
+def test_antispam_limits_have_safe_defaults_and_can_be_changed(tmp_path):
+    write_point(tmp_path, "one", 1, -1)
+    points, errors = load_points(tmp_path)
+    assert errors == {}
+    limits = points[0].limits
+    assert (
+        limits.order_create_limit,
+        limits.order_create_window_minutes,
+        limits.order_cancel_limit,
+        limits.order_cancel_window_minutes,
+        limits.support_limit,
+        limits.support_window_minutes,
+    ) == (10, 30, 5, 30, 5, 30)
+
+    path = tmp_path / "one" / "point.toml"
+    path.write_text(
+        path.read_text(encoding="utf-8")
+        + "\n[limits]\norder_create_limit = 2\norder_create_window_minutes = 15\n"
+        "order_cancel_limit = 1\norder_cancel_window_minutes = 10\n"
+        "support_limit = 3\nsupport_window_minutes = 20\n",
+        encoding="utf-8",
+    )
+    points, errors = load_points(tmp_path)
+    assert errors == {}
+    limits = points[0].limits
+    assert (
+        limits.order_create_limit,
+        limits.order_create_window_minutes,
+        limits.order_cancel_limit,
+        limits.order_cancel_window_minutes,
+        limits.support_limit,
+        limits.support_window_minutes,
+    ) == (2, 15, 1, 10, 3, 20)
+
+
 @pytest.mark.parametrize(
     "section",
     [
@@ -129,6 +164,9 @@ def test_limits_and_timers_from_file(tmp_path):
         "[timers]\nremind_after_minutes = [20]",  # позже автоотмены
         "[timers]\nremind_after_minutes = [6, 3]",
         "[timers]\nauto_cancel_minutes = 0",
+        "[limits]\norder_create_limit = 0",
+        "[limits]\norder_cancel_window_minutes = 0",
+        "[limits]\nsupport_window_minutes = \"30\"",
     ],
 )
 def test_bad_limits_and_timers_stop_only_this_point(tmp_path, section):
@@ -152,6 +190,29 @@ def test_examples_become_valid_after_filling_in(tmp_path):
     points, errors = load_points(tmp_path)
     assert errors == {} and len(points) == 2
     assert points[0].limits.max_active_orders == 2  # значения по умолчанию из согласованных правил
+
+
+def test_support_global_limit_settings_are_optional(tmp_path):
+    path = tmp_path / "settings.toml"
+    path.write_text(f'alert_bot_token = "{token(1)}"\ndev_chat_id = 5\n', encoding="utf-8")
+    settings, error = load_settings(path)
+    assert error is None
+    assert settings.support_global_limit == 20 and settings.support_global_window_minutes == 10
+
+    path.write_text(
+        f'alert_bot_token = "{token(1)}"\ndev_chat_id = 5\n'
+        "support_global_limit = 7\nsupport_global_window_minutes = 3\n",
+        encoding="utf-8",
+    )
+    settings, error = load_settings(path)
+    assert error is None
+    assert settings.support_global_limit == 7 and settings.support_global_window_minutes == 3
+
+    path.write_text(
+        f'alert_bot_token = "{token(1)}"\ndev_chat_id = 5\nsupport_global_limit = 0\n',
+        encoding="utf-8",
+    )
+    assert "support_global_limit" in load_settings(path)[1]
 
 
 # --- Меню ---

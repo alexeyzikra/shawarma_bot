@@ -20,6 +20,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from app.ratelimit import ORDER_CANCEL, ORDER_CREATE
+
 # Изменения схемы базы. Каждая строка — новая версия, старые строки не меняем.
 # При запуске к базе каждой точки автоматически применяются недостающие версии.
 MIGRATIONS = [
@@ -157,6 +159,19 @@ MIGRATIONS = [
         PRIMARY KEY (broadcast_id, user_id)
     );
     CREATE INDEX broadcast_targets_pending ON broadcast_targets (broadcast_id, status, user_id);
+    """,
+    """
+    -- Скользящие окна защиты от спама. Счётчики ведёт каждая точка в своей
+    -- базе, поэтому чужие пользователи и точки не смешиваются. Отмена заказа
+    -- добавляет своё событие, но не удаляет событие создания: цикл
+    -- «заказал — отменил — заказал» не обходит лимит.
+    CREATE TABLE rate_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,               -- support | order_create | order_cancel
+        at INTEGER NOT NULL               -- время точки, секунды с 1970 года
+    );
+    CREATE INDEX rate_events_window ON rate_events (user_id, kind, at);
     """,
 ]
 
@@ -349,6 +364,63 @@ class Database:
 
         await self._run(work)
 
+    # --- Защита от спама: скользящие окна ---
+
+    async def rate_check(
+        self, user_id: int, kind: str, limit: int, now: int, window_seconds: int
+    ) -> tuple[bool, int]:
+        """Можно ли сейчас совершить действие. Второе значение — через сколько ждать."""
+
+        def work(conn):
+            with conn:
+                return _rate_check(conn, user_id, kind, limit, now, window_seconds)
+
+        return await self._run(work)
+
+    async def rate_hit(
+        self, user_id: int, kind: str, limit: int, now: int, window_seconds: int
+    ) -> tuple[bool, int]:
+        """Атомарно проверяет лимит и записывает событие, если он ещё не исчерпан."""
+
+        def work(conn):
+            with conn:
+                allowed, retry_after = _rate_check(conn, user_id, kind, limit, now, window_seconds)
+                if not allowed:
+                    return False, retry_after
+                _rate_add(conn, user_id, kind, now)
+                return True, 0
+
+        return await self._run(work)
+
+    async def rate_forget(self, user_id: int, kind: str, now: int) -> None:
+        """Возвращает слот после rate_hit, если действие так и не состоялось
+        (например, общий лимит поддержки не дал отправить сообщение)."""
+
+        def work(conn):
+            with conn:
+                conn.execute(
+                    """
+                    DELETE FROM rate_events WHERE id = (
+                        SELECT id FROM rate_events
+                        WHERE user_id = ? AND kind = ? AND at = ?
+                        ORDER BY id DESC LIMIT 1
+                    )
+                    """,
+                    (user_id, kind, now),
+                )
+
+        await self._run(work)
+
+    async def cleanup_rate_events(self, before: int) -> int:
+        """Удаляет события старше срока хранения. Возвращает, сколько удалено."""
+
+        def work(conn):
+            with conn:
+                cursor = conn.execute("DELETE FROM rate_events WHERE at <= ?", (before,))
+                return cursor.rowcount
+
+        return await self._run(work)
+
     # --- Заказы ---
 
     async def create_order(
@@ -361,11 +433,24 @@ class Database:
         minutes: int,
         customer_label: str | None = None,
         now: int | None = None,
-    ) -> int:
-        """Заказ ещё не ушёл персоналу, поэтому его статус sending."""
+        rate_limit: int | None = None,
+        rate_window_seconds: int | None = None,
+    ) -> int | None:
+        """Заказ ещё не ушёл персоналу, поэтому его статус sending.
+
+        Если передан rate_limit, в той же транзакции проверяется, не слишком ли
+        часто этот клиент создаёт заказы. None — лимит исчерпан.
+        """
 
         def work(conn):
             with conn:
+                at = now if now is not None else int(time.time())
+                if rate_limit is not None and rate_window_seconds is not None:
+                    allowed, _ = _rate_check(
+                        conn, user_id, ORDER_CREATE, rate_limit, at, rate_window_seconds
+                    )
+                    if not allowed:
+                        return None
                 cursor = conn.execute(
                     """
                     INSERT INTO orders
@@ -373,7 +458,7 @@ class Database:
                     VALUES (?, ?, ?, ?, ?, ?, ?, 'sending', ?)
                     """,
                     (
-                        now if now is not None else int(time.time()),
+                        at,
                         user_id,
                         username,
                         customer_name,
@@ -383,7 +468,62 @@ class Database:
                         customer_label,
                     ),
                 )
+                # Событие пишется всегда: даже без ограничения видно, сколько
+                # заказов клиент сделал, и отмена его не стирает.
+                _rate_add(conn, user_id, ORDER_CREATE, at)
                 return cursor.lastrowid
+
+        return await self._run(work)
+
+    async def cancel_order_by_client(
+        self,
+        order_id: int,
+        user_id: int,
+        now: int,
+        *,
+        limit: int,
+        window_seconds: int,
+        actor_name: str | None,
+        messages: list[dict],
+    ) -> tuple[str, int]:
+        """Отменяет свой заказ, атомарно проверяя частоту отмен.
+
+        Возвращает ("cancelled", 0), ("limited", секунды до повтора) или
+        ("unavailable", 0), если заказ уже нельзя отменить.
+        """
+
+        def work(conn):
+            with conn:
+                row = conn.execute(
+                    "SELECT user_id, status FROM orders WHERE id = ?", (order_id,)
+                ).fetchone()
+                if (
+                    row is None
+                    or row["user_id"] != user_id
+                    or row["status"] not in ("sending", "new", "accepted")
+                ):
+                    return "unavailable", 0
+                allowed, retry_after = _rate_check(
+                    conn, user_id, ORDER_CANCEL, limit, now, window_seconds
+                )
+                if not allowed:
+                    return "limited", retry_after
+                done = _apply_transition(
+                    conn,
+                    order_id,
+                    ("sending", "new", "accepted"),
+                    "cancelled",
+                    now,
+                    actor_id=user_id,
+                    actor_name=actor_name,
+                    note=None,
+                    fields=None,
+                    messages=messages,
+                )
+                if not done:
+                    return "unavailable", 0
+                _rate_add(conn, user_id, ORDER_CANCEL, now)
+                return "cancelled", 0
 
         return await self._run(work)
 
@@ -447,19 +587,19 @@ class Database:
         """
 
         def work(conn):
-            columns = {"status": status, "status_by": actor_name, "status_note": note, **(fields or {})}
-            assignments = ", ".join(f"{name} = ?" for name in columns)
-            marks = ",".join("?" * len(allowed))
             with conn:
-                cursor = conn.execute(
-                    f"UPDATE orders SET {assignments} WHERE id = ? AND status IN ({marks})",
-                    (*columns.values(), order_id, *allowed),
+                return _apply_transition(
+                    conn,
+                    order_id,
+                    allowed,
+                    status,
+                    now,
+                    actor_id=actor_id,
+                    actor_name=actor_name,
+                    note=note,
+                    fields=fields,
+                    messages=messages,
                 )
-                if cursor.rowcount == 0:
-                    return False
-                _log_event(conn, order_id, status, actor_id, actor_name, note, now)
-                _enqueue(conn, messages or [], now)
-                return True
 
         return await self._run(work)
 
@@ -915,6 +1055,69 @@ def _log_event(conn, order_id, status, actor_id, actor_name, note, now) -> None:
     conn.execute(
         "INSERT INTO order_events (order_id, at, status, actor_id, actor_name, note) VALUES (?, ?, ?, ?, ?, ?)",
         (order_id, now, status, actor_id, actor_name, note),
+    )
+
+
+def _apply_transition(
+    conn,
+    order_id: int,
+    allowed: tuple[str, ...],
+    status: str,
+    now: int,
+    *,
+    actor_id: int | None,
+    actor_name: str | None,
+    note: str | None,
+    fields: dict | None,
+    messages: list[dict] | None,
+) -> bool:
+    """Общая часть смены статуса: вызывается уже внутри транзакции."""
+    columns = {"status": status, "status_by": actor_name, "status_note": note, **(fields or {})}
+    assignments = ", ".join(f"{name} = ?" for name in columns)
+    marks = ",".join("?" * len(allowed))
+    cursor = conn.execute(
+        f"UPDATE orders SET {assignments} WHERE id = ? AND status IN ({marks})",
+        (*columns.values(), order_id, *allowed),
+    )
+    if cursor.rowcount == 0:
+        return False
+    _log_event(conn, order_id, status, actor_id, actor_name, note, now)
+    _enqueue(conn, messages or [], now)
+    return True
+
+
+def _rate_window(conn, user_id: int, kind: str, now: int, window_seconds: int) -> tuple[int, int | None]:
+    """(сколько событий в окне, время самого старого из них)."""
+    row = conn.execute(
+        """
+        SELECT COUNT(*), MIN(at) FROM rate_events
+        WHERE user_id = ? AND kind = ? AND at > ? AND at <= ?
+        """,
+        (user_id, kind, now - window_seconds, now),
+    ).fetchone()
+    return row[0], row[1]
+
+
+def _rate_check(
+    conn, user_id: int, kind: str, limit: int, now: int, window_seconds: int
+) -> tuple[bool, int]:
+    """Проверяет лимит и заодно убирает давно истёкшие события этого клиента."""
+    conn.execute(
+        "DELETE FROM rate_events WHERE user_id = ? AND kind = ? AND at <= ?",
+        (user_id, kind, now - window_seconds),
+    )
+    count, oldest = _rate_window(conn, user_id, kind, now, window_seconds)
+    if count < limit:
+        return True, 0
+    # Когда самое старое событие выйдет из окна, счётчик уменьшится.
+    retry_after = int(oldest + window_seconds - now) if oldest is not None else window_seconds
+    return False, max(1, retry_after)
+
+
+def _rate_add(conn, user_id: int, kind: str, now: int) -> None:
+    conn.execute(
+        "INSERT INTO rate_events (user_id, kind, at) VALUES (?, ?, ?)",
+        (user_id, kind, now),
     )
 
 

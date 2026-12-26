@@ -24,6 +24,11 @@ log = logging.getLogger("alerts")
 REPEAT_AFTER_SECONDS = 30 * 60
 MAX_TEXT = 3500
 
+# Результат отправки сообщения в поддержку.
+SUPPORT_SENT = "sent"
+SUPPORT_LIMITED = "limited"
+SUPPORT_FAILED = "failed"
+
 
 class Alerts:
     def __init__(self, settings: Settings, bot_factory=make_bot, batch_seconds: float = 2, retry_seconds: float = 60):
@@ -34,6 +39,11 @@ class Alerts:
         self._last_sent: dict[str, float] = {}
         self._batch_seconds = batch_seconds
         self._retry_seconds = retry_seconds
+        # Поддержка не попадает в очередь аварий и не может её вытеснить.
+        # Общий лимит на процесс защищает чат разработчика от потока с многих аккаунтов.
+        self._support_global_limit = max(1, int(settings.support_global_limit))
+        self._support_window = max(1, int(settings.support_global_window_minutes)) * 60
+        self._support_times: deque[int] = deque()
 
     @property
     def enabled(self) -> bool:
@@ -55,17 +65,40 @@ class Alerts:
             self._queue.append(text[:MAX_TEXT])
             self._wake.set()
 
-    async def send_now(self, text: str) -> bool:
-        """Отправляет сразу и сообщает, получилось ли (нужно для /support)."""
-        if not self.enabled:
+    def _take_support_slot(self, now: int) -> bool:
+        """Занимает место в общем окне поддержки. Место занимаем до отправки,
+        чтобы одновременные обращения с разных точек не обошли лимит."""
+        cutoff = now - self._support_window
+        while self._support_times and self._support_times[0] <= cutoff:
+            self._support_times.popleft()
+        if len(self._support_times) >= self._support_global_limit:
             return False
+        self._support_times.append(now)
+        return True
+
+    async def send_support(self, text: str, now: int | None = None) -> str:
+        """Отправляет обращение в поддержку без очереди аварий.
+
+        Возвращает SUPPORT_SENT, SUPPORT_LIMITED (общий лимит процесса) или
+        SUPPORT_FAILED. Время можно передать из точки, чтобы тесты умели его
+        перематывать; без него берётся обычное время процесса.
+        """
+        if not self.enabled:
+            return SUPPORT_FAILED
+        moment = int(time.time()) if now is None else int(now)
+        if not self._take_support_slot(moment):
+            return SUPPORT_LIMITED
         text = mask_tokens(text)
         try:
             await send_reliably(self._bot, self._chat_id, text[:MAX_TEXT])
-            return True
+            return SUPPORT_SENT
         except Exception as error:  # noqa: BLE001 - любая неудача означает одно: не доставлено
             log.error("Не удалось отправить сообщение служебным ботом: %s", error)
-            return False
+            return SUPPORT_FAILED
+
+    async def send_now(self, text: str, now: int | None = None) -> bool:
+        """Совместимость: сообщает только, доставлено ли сообщение."""
+        return await self.send_support(text, now=now) == SUPPORT_SENT
 
     def forget(self, key: str) -> None:
         """Проблема решена: если она повторится, сообщить о ней нужно сразу."""

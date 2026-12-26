@@ -5,6 +5,7 @@ from datetime import timedelta
 from app.cart import format_price
 from app.hours import describe_moment
 from app.point import Point
+from app.ratelimit import ORDER_CREATE, order_create_limited
 
 DAY = 24 * 3600
 
@@ -88,6 +89,16 @@ async def order_barrier(point: Point, user_id: int, total: int) -> str | None:
     active = await point.db.active_orders_count(user_id, now)
     if active >= limits.max_active_orders:
         return f"У вас уже есть активные заказы ({active}). Новый можно оформить, когда заберёте их."
+
+    allowed, retry_after = await point.db.rate_check(
+        user_id,
+        ORDER_CREATE,
+        limits.order_create_limit,
+        now,
+        limits.order_create_window_minutes * 60,
+    )
+    if not allowed:
+        return order_create_limited(retry_after)
 
     if not await point.db.has_completed_order(user_id, now) and total > limits.first_order_max:
         return (

@@ -30,6 +30,9 @@ from app.stoplist import describe_stopped, stop_reminder_keyboard
 # Заказ в статусе sending дольше этого срока: процесс упал в момент отправки.
 SENDING_TIMEOUT = 180
 WEEKLY_REPORT_HOUR = 10
+# События защиты от спама старше этого срока не нужны. Если окно какого-то
+# лимита настроено длиннее, храним не меньше самого длинного окна.
+RATE_EVENT_RETENTION_SECONDS = 7 * 24 * 3600
 
 
 async def fail_stuck_sending(point: Point, bot: Bot) -> None:
@@ -163,7 +166,27 @@ async def send_weekly_report(point: Point, bot: Bot) -> None:
     await point.db.set_setting("weekly_report_week", week)
 
 
-STEPS = (repost_after_migration, fail_stuck_sending, remind_and_expire, auto_close, morning_stop_reminder, send_weekly_report)
+async def cleanup_rate_events(point: Point, bot: Bot) -> None:
+    """Убирает старые события лимитов, чтобы неактивные пользователи не копили их вечно."""
+    limits = point.config.limits
+    longest_window = max(
+        limits.order_create_window_minutes,
+        limits.order_cancel_window_minutes,
+        limits.support_window_minutes,
+    ) * 60
+    retention = max(RATE_EVENT_RETENTION_SECONDS, longest_window)
+    await point.db.cleanup_rate_events(point.timestamp() - retention)
+
+
+STEPS = (
+    repost_after_migration,
+    fail_stuck_sending,
+    remind_and_expire,
+    auto_close,
+    morning_stop_reminder,
+    send_weekly_report,
+    cleanup_rate_events,
+)
 
 
 async def run_maintenance(point: Point, bot: Bot) -> None:

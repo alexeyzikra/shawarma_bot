@@ -30,6 +30,9 @@ class Settings:
     alert_bot_token: str | None = None
     dev_chat_id: int | None = None
     healthcheck_url: str | None = None
+    # Общий лимит поддержки на весь процесс: все точки пишут в один чат разработчика.
+    support_global_limit: int = 20
+    support_global_window_minutes: int = 10
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,13 @@ class Limits:
     no_show_limit: int = 2
     no_show_window_days: int = 60
     block_days: int = 30
+    # Защита от спама. Окна широкие: обычному клиенту они почти никогда не мешают.
+    order_create_limit: int = 10  # столько заказов за окно
+    order_create_window_minutes: int = 30
+    order_cancel_limit: int = 5  # столько отмен за окно (одна обычная отмена не блокирует)
+    order_cancel_window_minutes: int = 30
+    support_limit: int = 5  # столько обращений в поддержку от одного клиента за окно
+    support_window_minutes: int = 30
 
 
 @dataclass(frozen=True)
@@ -76,7 +86,14 @@ def load_settings(path: Path) -> tuple[Settings, str | None]:
     except tomllib.TOMLDecodeError as error:
         return Settings(), f"{path.name}: ошибка в синтаксисе ({error}): оповещения выключены"
 
-    unknown = set(raw) - {"alert_bot_token", "dev_chat_id", "healthcheck_url"}
+    allowed = {
+        "alert_bot_token",
+        "dev_chat_id",
+        "healthcheck_url",
+        "support_global_limit",
+        "support_global_window_minutes",
+    }
+    unknown = set(raw) - allowed
     token, chat_id = raw.get("alert_bot_token"), raw.get("dev_chat_id")
     healthcheck = raw.get("healthcheck_url") or None
     if unknown:
@@ -87,7 +104,23 @@ def load_settings(path: Path) -> tuple[Settings, str | None]:
         return Settings(), f"{path.name}: неверный dev_chat_id: оповещения выключены"
     if healthcheck is not None and not (isinstance(healthcheck, str) and healthcheck.startswith("http")):
         return Settings(), f"{path.name}: неверный healthcheck_url: оповещения выключены"
-    return Settings(alert_bot_token=token, dev_chat_id=chat_id, healthcheck_url=healthcheck), None
+    base = Settings()
+    support_limit = raw.get("support_global_limit", base.support_global_limit)
+    support_window = raw.get("support_global_window_minutes", base.support_global_window_minutes)
+    if isinstance(support_limit, bool) or not isinstance(support_limit, int) or support_limit < 1:
+        return Settings(), f"{path.name}: неверный support_global_limit: оповещения выключены"
+    if isinstance(support_window, bool) or not isinstance(support_window, int) or support_window < 1:
+        return Settings(), f"{path.name}: неверный support_global_window_minutes: оповещения выключены"
+    return (
+        Settings(
+            alert_bot_token=token,
+            dev_chat_id=chat_id,
+            healthcheck_url=healthcheck,
+            support_global_limit=support_limit,
+            support_global_window_minutes=support_window,
+        ),
+        None,
+    )
 
 
 def _chat_id(raw: dict, key: str) -> int:
@@ -134,6 +167,22 @@ def _parse_limits(raw) -> Limits:
         no_show_limit=_positive(section, "no_show_limit", base.no_show_limit, "limits"),
         no_show_window_days=_positive(section, "no_show_window_days", base.no_show_window_days, "limits"),
         block_days=_positive(section, "block_days", base.block_days, "limits"),
+        order_create_limit=_positive(
+            section, "order_create_limit", base.order_create_limit, "limits"
+        ),
+        order_create_window_minutes=_positive(
+            section, "order_create_window_minutes", base.order_create_window_minutes, "limits"
+        ),
+        order_cancel_limit=_positive(
+            section, "order_cancel_limit", base.order_cancel_limit, "limits"
+        ),
+        order_cancel_window_minutes=_positive(
+            section, "order_cancel_window_minutes", base.order_cancel_window_minutes, "limits"
+        ),
+        support_limit=_positive(section, "support_limit", base.support_limit, "limits"),
+        support_window_minutes=_positive(
+            section, "support_window_minutes", base.support_window_minutes, "limits"
+        ),
     )
 
 

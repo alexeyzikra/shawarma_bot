@@ -17,6 +17,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
+from app.alerts import SUPPORT_LIMITED, SUPPORT_SENT
 from app.cart import (
     cart_snapshot,
     cart_total,
@@ -36,9 +37,6 @@ from app.keyboards import (
     sizes_keyboard,
 )
 from app.orders import (
-    ACCEPTED,
-    CANCELLED,
-    NEW,
     READY,
     SENDING,
     UNDELIVERED,
@@ -49,6 +47,14 @@ from app.orders import (
 )
 from app.outbox import flush_outbox, to_staff
 from app.point import DeliveryError, Point
+from app.ratelimit import (
+    ORDER_CREATE,
+    SUPPORT,
+    order_cancel_limited,
+    order_create_limited,
+    support_global_limited,
+    support_user_limited,
+)
 from app.rules import allowed_minutes, closed_text, order_barrier, pickup_clock
 from app.stoplist import dish_is_stopped, extra_item, size_is_stopped, unavailable_lines
 from app.telegram import ack, show, show_keyboard
@@ -229,13 +235,32 @@ async def support_message(message: Message, state: FSMContext, point: Point) -> 
         return
 
     user = message.from_user
+    limits = point.config.limits
+    now = point.timestamp()
+    allowed, retry_after = await point.db.rate_hit(
+        user.id,
+        SUPPORT,
+        limits.support_limit,
+        now,
+        limits.support_window_minutes * 60,
+    )
+    if not allowed:
+        await message.answer(support_user_limited(retry_after))
+        return
+
     report = (
         f"🆘 Сообщение в техподдержку\n"
         f"Точка: {point.name} ({point.slug})\n"
         f"От: {user.full_name} (@{user.username or 'без username'}, id {user.id})\n\n"
         f"{text[:MAX_SUPPORT_TEXT]}"
     )
-    if not await point.alerts.send_now(report):
+    status = await point.alerts.send_support(report, now=now)
+    if status != SUPPORT_SENT:
+        # Отправка не состоялась — не тратим личный лимит клиента зря.
+        await point.db.rate_forget(user.id, SUPPORT, now)
+        if status == SUPPORT_LIMITED:
+            await message.answer(support_global_limited())
+            return
         await message.answer("Не получилось отправить сообщение. Попробуйте, пожалуйста, чуть позже.")
         return
     await state.set_state(None)
@@ -554,6 +579,7 @@ async def confirm_order(callback: CallbackQuery, state: FSMContext, bot: Bot, po
         return
 
     now = point.timestamp()
+    limits = point.config.limits
     order_id = await point.db.create_order(
         user_id=user.id,
         username=user.username,
@@ -563,7 +589,24 @@ async def confirm_order(callback: CallbackQuery, state: FSMContext, bot: Bot, po
         minutes=minutes,
         customer_label=await customer_label(point, user.id),
         now=now,
+        rate_limit=limits.order_create_limit,
+        rate_window_seconds=limits.order_create_window_minutes * 60,
     )
+    if order_id is None:
+        _, retry_after = await point.db.rate_check(
+            user.id,
+            ORDER_CREATE,
+            limits.order_create_limit,
+            now,
+            limits.order_create_window_minutes * 60,
+        )
+        await state.set_state(None)
+        await show(
+            callback,
+            f"{order_create_limited(retry_after)}\n\n{format_cart_text(point.menu, cart)}",
+            cart_keyboard(point.menu, cart),
+        )
+        return
     order = await point.db.get_order(order_id)
     try:
         sent = await point.send_to_staff(bot, order_text(point, order), reply_markup=staff_keyboard(point, order))
@@ -621,16 +664,21 @@ async def client_cancels_order(callback: CallbackQuery, bot: Bot, point: Point) 
         return
 
     order_id = order["id"]
-    done = await point.db.transition(
+    limits = point.config.limits
+    result, retry_after = await point.db.cancel_order_by_client(
         order_id,
-        (SENDING, NEW, ACCEPTED),
-        CANCELLED,
+        callback.from_user.id,
         point.timestamp(),
-        actor_id=callback.from_user.id,
+        limit=limits.order_cancel_limit,
+        window_seconds=limits.order_cancel_window_minutes * 60,
         actor_name=order["customer_name"],
         messages=[to_staff(order, f"🙅 Клиент отменил заказ №{order_id}. Готовить не нужно.")],
     )
-    if not done:
+    if result == "limited":
+        await show(callback, order_cancel_limited(retry_after))
+        await ack(callback)
+        return
+    if result != "cancelled":
         await ack(callback, "Этот заказ уже нельзя отменить", show_alert=True)
         return
     await ack(callback)
