@@ -124,8 +124,12 @@ def test_token_revoked_while_running_is_noticed_quickly(tmp_path):
         bad = token(2)
 
         async def during(w):
-            await asyncio.sleep(0.1)
-            assert w.polls(bad) > 0
+            # Старт двух точек идёт параллельно и под нагрузкой может занять
+            # чуть больше 0,1 с. Ждём событие, а не фиксированную паузу.
+            deadline = time.monotonic() + 3
+            while w.polls(bad) == 0 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert w.polls(bad) > 0, "точка Б не успела начать polling за 3 секунды"
             w.fail_by_token[bad] = lambda m: TelegramUnauthorizedError(method=m, message="Unauthorized")
             await asyncio.sleep(0.3)
 
