@@ -15,6 +15,7 @@ import time
 from collections import deque
 
 from app.config import Settings
+from app.logs import mask_tokens
 from app.telegram import make_bot, send_reliably
 
 log = logging.getLogger("alerts")
@@ -46,6 +47,9 @@ class Alerts:
             if last is not None and now - last < REPEAT_AFTER_SECONDS:
                 return
             self._last_sent[key] = now
+        # Маскируем до обрезки: иначе обрезанный токен мог бы попасть в текст
+        # в виде, который уже не распознается шаблоном.
+        text = mask_tokens(text)
         log.warning("%s", text)
         if self.enabled:
             self._queue.append(text[:MAX_TEXT])
@@ -55,6 +59,7 @@ class Alerts:
         """Отправляет сразу и сообщает, получилось ли (нужно для /support)."""
         if not self.enabled:
             return False
+        text = mask_tokens(text)
         try:
             await send_reliably(self._bot, self._chat_id, text[:MAX_TEXT])
             return True

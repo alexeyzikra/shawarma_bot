@@ -435,6 +435,33 @@ def test_alert_duplicates_are_suppressed_until_problem_is_resolved(tmp_path):
     asyncio.run(run())
 
 
+def test_alerts_mask_tokens_in_immediate_and_queued_messages():
+    async def run():
+        session = FakeSession()
+        alerts = Alerts(
+            Settings(alert_bot_token=token(99), dev_chat_id=1),
+            bot_factory=lambda t: Bot(token=t, session=session),
+            batch_seconds=0,
+            retry_seconds=0.01,
+        )
+        secret = token(7)
+
+        assert await alerts.send_now(f"сообщение в поддержку: {secret}")
+        task = asyncio.create_task(alerts.run())
+        alerts.notify(f"авария: {secret}")
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await alerts.close()
+
+        sent = session.sent_to(1)
+        assert len(sent) == 2
+        assert all(secret not in text for text in sent)
+        assert all("<ТОКЕН СКРЫТ>" in text for text in sent)
+
+    asyncio.run(run())
+
+
 def test_tokens_never_reach_the_log():
     import logging
 
