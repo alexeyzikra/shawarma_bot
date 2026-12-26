@@ -17,6 +17,7 @@ from aiogram.types import Message
 from app.alerts import Alerts
 from app.config import PointConfig
 from app.db import Database
+from app.marketing import MarketingConfig
 from app.menu import Menu
 from app.telegram import send_reliably
 
@@ -33,6 +34,7 @@ class Point:
     config: PointConfig
     db: Database
     alerts: Alerts
+    marketing: MarketingConfig = field(default_factory=MarketingConfig)
     # Источник времени. В автотестах подменяется, чтобы «перематывать» минуты и дни.
     clock: object = time.time
     log: logging.Logger = field(init=False)

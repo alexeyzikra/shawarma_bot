@@ -21,6 +21,7 @@ from aiogram.client.session.middlewares.base import BaseRequestMiddleware
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.exceptions import (
     TelegramAPIError,
+    TelegramBadRequest,
     TelegramMigrateToChat,
     TelegramNetworkError,
     TelegramServerError,
@@ -31,14 +32,17 @@ from aiogram.methods import GetUpdates
 from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery
 
 from app.alerts import Alerts
+from app.broadcast import TrackUsers, broadcast_loop
 from app.config import PointConfig, base_dir, load_points, load_settings
 from app.db import Database
+from app.handlers.broadcast import build_broadcast_router
 from app.handlers.client import build_client_router
 from app.handlers.errors import on_error
 from app.handlers.reports import build_reports_router
 from app.handlers.staff import build_staff_router
 from app.heartbeat import heartbeat
 from app.logs import mask_tokens
+from app.marketing import load_marketing_config
 from app.maintenance import maintenance_loop
 from app.point import Point
 from app.storage import SqliteStorage
@@ -133,10 +137,13 @@ def build_dispatcher(point: Point) -> tuple[Dispatcher, InFlight]:
     inflight = InFlight()
     dispatcher.update.outer_middleware(inflight)
     dispatcher.errors.register(on_error)
+    dispatcher.message.outer_middleware(TrackUsers(point))
+    dispatcher.callback_query.outer_middleware(TrackUsers(point))
     # Порядок важен: сначала чат сотрудников, потом клиент. Сообщение из чужого чата
     # не подойдёт первым двум наборам и дойдёт до клиентского, который работает только в личке.
     dispatcher.include_router(build_staff_router())
     dispatcher.include_router(build_reports_router())
+    dispatcher.include_router(build_broadcast_router())
     dispatcher.include_router(build_client_router())
     dispatcher.include_router(build_fallback_router())
     return dispatcher, inflight
@@ -201,6 +208,33 @@ async def prepare_bot(point: Point, bot: Bot) -> None:
             ],
             scope=BotCommandScopeChat(chat_id=await point.staff_chat_id()),
         )
+        # Доверенные менеджеры видят /broadcast в меню личного чата с ботом.
+        # Если менеджер ещё не открывал чат, Telegram такую настройку отклонит —
+        # это не мешает ему просто написать /broadcast.
+        for manager_id in point.marketing.manager_ids:
+            try:
+                await bot.set_my_commands(
+                    [
+                        BotCommand(command="start", description="Начать заказ / открыть меню"),
+                        BotCommand(command="support", description="Сообщить о проблеме"),
+                        BotCommand(command="broadcast", description="Рассылка клиентам"),
+                    ],
+                    scope=BotCommandScopeChat(chat_id=manager_id),
+                )
+            except TelegramBadRequest as error:
+                # Telegram не знает личный чат, пока человек не нажал /start.
+                # Это не ошибка: /broadcast всё равно заработает, как только он откроет бота.
+                if "chat not found" in str(error).lower():
+                    point.log.info(
+                        "Менеджер %s ещё не открывал чат с ботом: подсказка /broadcast не добавлена",
+                        manager_id,
+                    )
+                else:
+                    point.log.warning(
+                        "Не удалось добавить команды менеджеру %s: %s", manager_id, describe_error(error)
+                    )
+            except Exception as error:  # noqa: BLE001 - необязательная подсказка команд
+                point.log.warning("Не удалось добавить команды менеджеру %s: %s", manager_id, error)
     except Exception as error:  # noqa: BLE001 - без подсказки команд заказы всё равно принимаются
         point.log.warning("Подготовка бота прошла не полностью: %s", describe_error(error))
     await check_staff_chat(point, bot)
@@ -256,8 +290,11 @@ async def run_bot_once(point: Point, bot_factory, stop: asyncio.Event, timing: T
         background = asyncio.create_task(
             maintenance_loop(point, bot, timing.maintenance_every), name=f"maintenance-{point.slug}"
         )
+        broadcasts = asyncio.create_task(
+            broadcast_loop(point, bot), name=f"broadcast-{point.slug}"
+        )
         stopper = asyncio.create_task(stop.wait(), name=f"stop-{point.slug}")
-        tasks = (polling, guard, background, stopper)
+        tasks = (polling, guard, background, broadcasts, stopper)
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -268,6 +305,7 @@ async def run_bot_once(point: Point, bot_factory, stop: asyncio.Event, timing: T
                     polling.cancel()
             guard.cancel()
             background.cancel()
+            broadcasts.cancel()
             stopper.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
         # Сюда попадаем, если упал сторож или сам приём сообщений.
@@ -325,10 +363,28 @@ async def run_points(
     timing: Timing = Timing(),
 ) -> None:
     """Запускает все точки и ждёт, пока они все завершатся после сигнала остановки."""
+    marketing_by_slug = {}
+    for config in configs:
+        marketing, error = load_marketing_config(base_dir() / "points" / config.slug / "marketing.toml")
+        if error:
+            log.error("Точка %s: рассылки выключены: %s", config.slug, error)
+            alerts.notify(
+                f"⚠️ {config.name} ({config.slug}): marketing.toml: {error}. Рассылки выключены.",
+                key=f"{config.slug}:marketing",
+            )
+        else:
+            alerts.forget(f"{config.slug}:marketing")
+        marketing_by_slug[config.slug] = marketing
+
     supervisors = [
         asyncio.create_task(
             supervise_point(
-                Point(config=config, db=Database(data_dir / f"{config.slug}.db"), alerts=alerts),
+                Point(
+                    config=config,
+                    db=Database(data_dir / f"{config.slug}.db"),
+                    alerts=alerts,
+                    marketing=marketing_by_slug[config.slug],
+                ),
                 bot_factory,
                 stop,
                 timing,

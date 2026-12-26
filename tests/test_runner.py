@@ -292,6 +292,30 @@ def test_button_pressed_during_downtime_beats_the_auto_cancel_timer(tmp_path):
     asyncio.run(run())
 
 
+def test_broadcast_sender_works_inside_point(tmp_path):
+    """Отправитель рассылок должен запускаться вместе с точкой, а не только в тестах."""
+
+    async def run():
+        db = Database(tmp_path / "a.db")
+        await db.open()
+        await db.create_broadcast(
+            created_at=int(time.time()),
+            created_by=700,
+            created_by_name="Менеджер",
+            text="Реклама из фона",
+            audience="all",
+            audience_note="Все",
+            user_ids=[777],
+        )
+        await db.close()
+
+        world = World(tmp_path, [make_config()])
+        await world.run(0.3)
+        assert "Реклама из фона" in world.sessions[token(1)].sent_to(777)
+
+    asyncio.run(run())
+
+
 def test_pending_updates_are_not_dropped_on_start(tmp_path):
     """Было: drop_pending_updates=True выбрасывал всё, что пришло за время простоя."""
 
