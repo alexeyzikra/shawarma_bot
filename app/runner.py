@@ -21,6 +21,7 @@ from aiogram.client.session.middlewares.base import BaseRequestMiddleware
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.exceptions import (
     TelegramAPIError,
+    TelegramBadRequest,
     TelegramMigrateToChat,
     TelegramNetworkError,
     TelegramServerError,
@@ -220,6 +221,18 @@ async def prepare_bot(point: Point, bot: Bot) -> None:
                     ],
                     scope=BotCommandScopeChat(chat_id=manager_id),
                 )
+            except TelegramBadRequest as error:
+                # Telegram не знает личный чат, пока человек не нажал /start.
+                # Это не ошибка: /broadcast всё равно заработает, как только он откроет бота.
+                if "chat not found" in str(error).lower():
+                    point.log.info(
+                        "Менеджер %s ещё не открывал чат с ботом: подсказка /broadcast не добавлена",
+                        manager_id,
+                    )
+                else:
+                    point.log.warning(
+                        "Не удалось добавить команды менеджеру %s: %s", manager_id, describe_error(error)
+                    )
             except Exception as error:  # noqa: BLE001 - необязательная подсказка команд
                 point.log.warning("Не удалось добавить команды менеджеру %s: %s", manager_id, error)
     except Exception as error:  # noqa: BLE001 - без подсказки команд заказы всё равно принимаются
