@@ -1,10 +1,20 @@
 # Секреты и данные: в git не попадают
 .env
+.env.*
 settings.toml
 points/
 data/
 backups/
 orders.db
+
+# Страховка от случайных баз, дампов, архивов и ключей вне data/ и backups/
+*.db*
+*.sqlite*
+*.sql
+*.zip
+*.tar.gz
+*.pem
+*.key
 
 # Служебное
 __pycache__/
