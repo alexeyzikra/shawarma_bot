@@ -109,6 +109,55 @@ MIGRATIONS = [
         at INTEGER NOT NULL
     );
     """,
+    """
+    -- Все, кто писал боту в личку. Нужны для рассылок: Telegram не отдаёт
+    -- список пользователей, которые когда-либо запускали бота.
+    CREATE TABLE bot_users (
+        user_id INTEGER PRIMARY KEY,
+        username TEXT,
+        first_seen INTEGER NOT NULL,
+        last_seen INTEGER NOT NULL,
+        unreachable_at INTEGER,      -- Telegram сказал, что бот заблокирован или чат недоступен
+        opted_out_at INTEGER         -- клиент просил не присылать новинки и акции
+    );
+    CREATE INDEX bot_users_marketing ON bot_users (unreachable_at, opted_out_at);
+
+    -- Люди из чата сотрудников. Нужны только для нахождения их ID при настройке
+    -- доверенных менеджеров; тексты сообщений сюда не пишутся.
+    CREATE TABLE staff_users (
+        user_id INTEGER PRIMARY KEY,
+        username TEXT,
+        name TEXT,
+        first_seen INTEGER NOT NULL,
+        last_seen INTEGER NOT NULL
+    );
+
+    -- Рекламная рассылка. Получатели фиксируются на момент подтверждения.
+    CREATE TABLE broadcasts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at INTEGER NOT NULL,
+        created_by INTEGER NOT NULL,
+        created_by_name TEXT,
+        text TEXT NOT NULL,
+        audience TEXT NOT NULL,              -- all | ordered | loyal
+        audience_note TEXT NOT NULL,         -- понятное описание на момент запуска
+        status TEXT NOT NULL,                -- queued | sending | done | cancelled
+        total INTEGER NOT NULL,
+        finished_at INTEGER
+    );
+    CREATE INDEX broadcasts_open ON broadcasts (finished_at, id);
+
+    CREATE TABLE broadcast_targets (
+        broadcast_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',  -- pending | sent | unreachable | failed
+        attempts INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        sent_at INTEGER,
+        PRIMARY KEY (broadcast_id, user_id)
+    );
+    CREATE INDEX broadcast_targets_pending ON broadcast_targets (broadcast_id, status, user_id);
+    """,
 ]
 
 # Корзины, которых не трогали дольше этого срока, удаляются при запуске.
@@ -432,6 +481,312 @@ class Database:
                     _enqueue(conn, messages, now)
 
         await self._run(work)
+
+    # --- Клиенты для рассылок ---
+
+    async def remember_client(self, user_id: int, username: str | None, now: int) -> None:
+        """Запоминает, что человек писал боту. Повторное обращение делает его снова доступным."""
+
+        def work(conn):
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO bot_users (user_id, username, first_seen, last_seen)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        username = excluded.username,
+                        last_seen = excluded.last_seen,
+                        unreachable_at = NULL
+                    """,
+                    (user_id, username, now, now),
+                )
+
+        await self._run(work)
+
+    async def remember_staff(self, user_id: int, username: str | None, name: str, now: int) -> None:
+        """Запоминает человека из чата сотрудников, чтобы менеджер мог найти его numeric ID."""
+
+        def work(conn):
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO staff_users (user_id, username, name, first_seen, last_seen)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        username = excluded.username,
+                        name = excluded.name,
+                        last_seen = excluded.last_seen
+                    """,
+                    (user_id, username, name, now, now),
+                )
+
+        await self._run(work)
+
+    async def staff_users_list(self) -> list[dict]:
+        def work(conn):
+            rows = conn.execute("SELECT * FROM staff_users ORDER BY last_seen DESC, user_id").fetchall()
+            return [dict(row) for row in rows]
+
+        return await self._run(work)
+
+    async def marketing_opt_out(self, user_id: int, now: int) -> None:
+        """Клиент просит не присылать новинки и акции."""
+
+        def work(conn):
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO bot_users (user_id, first_seen, last_seen, opted_out_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        last_seen = excluded.last_seen,
+                        opted_out_at = excluded.opted_out_at
+                    """,
+                    (user_id, now, now, now),
+                )
+
+        await self._run(work)
+
+    async def marketing_excluded_ids(self) -> set[int]:
+        """Кому рассылку не шлём: отказались или Telegram уже сказал, что бот недоступен."""
+
+        def work(conn):
+            rows = conn.execute(
+                "SELECT user_id FROM bot_users WHERE opted_out_at IS NOT NULL OR unreachable_at IS NOT NULL"
+            ).fetchall()
+            return {row[0] for row in rows}
+
+        return await self._run(work)
+
+    async def all_client_ids(self) -> set[int]:
+        """Все, кого бот вообще знает: новые обращения, заказы и сохранённые имена."""
+
+        def work(conn):
+            rows = conn.execute(
+                """
+                SELECT user_id FROM bot_users
+                UNION
+                SELECT user_id FROM orders
+                UNION
+                SELECT user_id FROM customers
+                """
+            ).fetchall()
+            return {row[0] for row in rows}
+
+        return await self._run(work)
+
+    async def successful_order_stats(self) -> list[dict]:
+        """По каждому клиенту: сколько успешных заказов, на какую сумму и когда последний.
+
+        Успешный заказ — принятый, готовый или выданный. Отмены, отказы, автоотмены
+        и неявки в лояльность не входят.
+        """
+
+        def work(conn):
+            rows = conn.execute(
+                """
+                SELECT
+                    user_id,
+                    COUNT(*) AS orders_count,
+                    COALESCE(SUM(total), 0) AS total_sum,
+                    MAX(created_at) AS last_order
+                FROM orders
+                WHERE status IN ('accepted', 'ready', 'done')
+                GROUP BY user_id
+                """
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return await self._run(work)
+
+    async def marketing_unreachable(self, user_id: int, now: int) -> None:
+        """Запоминает, что Telegram не дал отправить этому человеку сообщение."""
+
+        def work(conn):
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO bot_users (user_id, first_seen, last_seen, unreachable_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET unreachable_at = excluded.unreachable_at
+                    """,
+                    (user_id, now, now, now),
+                )
+
+        await self._run(work)
+
+    # --- Рассылки ---
+
+    async def create_broadcast(
+        self,
+        *,
+        created_at: int,
+        created_by: int,
+        created_by_name: str,
+        text: str,
+        audience: str,
+        audience_note: str,
+        user_ids: list[int],
+    ) -> int:
+        """Создаёт рассылку и сразу фиксирует её получателей."""
+        user_ids = list(dict.fromkeys(user_ids))
+        if not user_ids:
+            raise ValueError("у рассылки нет получателей")
+
+        def work(conn):
+            with conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO broadcasts
+                        (created_at, created_by, created_by_name, text, audience, audience_note, status, total)
+                    VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)
+                    """,
+                    (created_at, created_by, created_by_name, text, audience, audience_note, len(user_ids)),
+                )
+                broadcast_id = cursor.lastrowid
+                conn.executemany(
+                    "INSERT INTO broadcast_targets (broadcast_id, user_id) VALUES (?, ?)",
+                    [(broadcast_id, user_id) for user_id in user_ids],
+                )
+                return broadcast_id
+
+        return await self._run(work)
+
+    async def get_broadcast(self, broadcast_id: int) -> dict | None:
+        def work(conn):
+            row = conn.execute("SELECT * FROM broadcasts WHERE id = ?", (broadcast_id,)).fetchone()
+            return dict(row) if row else None
+
+        return await self._run(work)
+
+    async def unfinished_broadcast(self) -> dict | None:
+        """Самая старая незавершённая рассылка: её и продолжает фоновый отправитель."""
+
+        def work(conn):
+            row = conn.execute(
+                "SELECT * FROM broadcasts WHERE finished_at IS NULL ORDER BY id LIMIT 1"
+            ).fetchone()
+            return dict(row) if row else None
+
+        return await self._run(work)
+
+    async def start_broadcast(self, broadcast_id: int) -> None:
+        def work(conn):
+            with conn:
+                conn.execute(
+                    "UPDATE broadcasts SET status = 'sending' WHERE id = ? AND status = 'queued'",
+                    (broadcast_id,),
+                )
+
+        await self._run(work)
+
+    async def pending_broadcast_targets(self, broadcast_id: int, limit: int = 20) -> list[dict]:
+        def work(conn):
+            rows = conn.execute(
+                """
+                SELECT user_id, attempts
+                FROM broadcast_targets
+                WHERE broadcast_id = ? AND status = 'pending'
+                ORDER BY user_id
+                LIMIT ?
+                """,
+                (broadcast_id, limit),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return await self._run(work)
+
+    async def mark_target_sent(self, broadcast_id: int, user_id: int, now: int) -> None:
+        def work(conn):
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE broadcast_targets
+                    SET status = 'sent', sent_at = ?, error = NULL, attempts = attempts + 1
+                    WHERE broadcast_id = ? AND user_id = ? AND status = 'pending'
+                    """,
+                    (now, broadcast_id, user_id),
+                )
+
+        await self._run(work)
+
+    async def mark_target_failed(self, broadcast_id: int, user_id: int, status: str, error: str) -> None:
+        if status not in ("unreachable", "failed"):
+            raise ValueError(f"неверный статус получателя: {status}")
+
+        def work(conn):
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE broadcast_targets
+                    SET status = ?, error = ?, attempts = attempts + 1
+                    WHERE broadcast_id = ? AND user_id = ? AND status = 'pending'
+                    """,
+                    (status, error[:300], broadcast_id, user_id),
+                )
+
+        await self._run(work)
+
+    async def cancel_broadcast(self, broadcast_id: int) -> bool:
+        """Останавливает ещё не законченную рассылку. False — она уже завершена."""
+
+        def work(conn):
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE broadcasts
+                    SET status = 'cancelled'
+                    WHERE id = ? AND finished_at IS NULL AND status IN ('queued', 'sending')
+                    """,
+                    (broadcast_id,),
+                )
+                return cursor.rowcount > 0
+
+        return await self._run(work)
+
+    async def complete_broadcast(self, broadcast_id: int, now: int) -> bool:
+        """Все получатели обработаны. False — рассылку уже остановили или завершили."""
+
+        def work(conn):
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE broadcasts
+                    SET status = 'done', finished_at = ?
+                    WHERE id = ? AND finished_at IS NULL AND status IN ('queued', 'sending')
+                    """,
+                    (now, broadcast_id),
+                )
+                return cursor.rowcount > 0
+
+        return await self._run(work)
+
+    async def close_cancelled_broadcast(self, broadcast_id: int, now: int) -> bool:
+        """Останавливаемая рассылка дошла до фонового отправителя и получила итог."""
+
+        def work(conn):
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE broadcasts
+                    SET finished_at = ?
+                    WHERE id = ? AND finished_at IS NULL AND status = 'cancelled'
+                    """,
+                    (now, broadcast_id),
+                )
+                return cursor.rowcount > 0
+
+        return await self._run(work)
+
+    async def broadcast_counts(self, broadcast_id: int) -> dict[str, int]:
+        def work(conn):
+            rows = conn.execute(
+                "SELECT status, COUNT(*) FROM broadcast_targets WHERE broadcast_id = ? GROUP BY status",
+                (broadcast_id,),
+            ).fetchall()
+            return {row[0]: row[1] for row in rows}
+
+        return await self._run(work)
 
     # --- Очередь исходящих сообщений ---
 

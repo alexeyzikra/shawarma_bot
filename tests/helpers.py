@@ -14,12 +14,14 @@ from app.alerts import Alerts
 from app.config import Limits, PointConfig, Settings, Timers
 from app.db import Database
 from app.hours import parse_schedule
+from app.marketing import MarketingConfig
 from app.menu import parse_menu
 from app.point import Point
 from app.maintenance import run_maintenance
 from app.runner import build_dispatcher
 
 CLIENT_ID = 777
+MANAGER_ID = 700
 STAFF_A = -1001
 STAFF_B = -1002
 ALL_DAY = {"default": "00:00-24:00"}
@@ -142,7 +144,14 @@ def make_config(
 class Harness:
     """Один клиент и одна точка: шлёт в бота нажатия так же, как это делает Telegram."""
 
-    def __init__(self, config: PointConfig, data_dir: Path, session: FakeSession | None = None, alerts=None):
+    def __init__(
+        self,
+        config: PointConfig,
+        data_dir: Path,
+        session: FakeSession | None = None,
+        alerts=None,
+        marketing: MarketingConfig | None = None,
+    ):
         self.session = session or FakeSession()
         self.alert_session = FakeSession()
         self.alerts = alerts or Alerts(
@@ -150,7 +159,12 @@ class Harness:
             bot_factory=lambda t: Bot(token=t, session=self.alert_session),
             batch_seconds=0,
         )
-        self.point = Point(config=config, db=Database(data_dir / f"{config.slug}.db"), alerts=self.alerts)
+        self.point = Point(
+            config=config,
+            db=Database(data_dir / f"{config.slug}.db"),
+            alerts=self.alerts,
+            marketing=marketing or MarketingConfig(),
+        )
         self.bot = Bot(token=config.token, session=self.session)
         self.dispatcher = None
         self._update_id = 0
@@ -214,6 +228,14 @@ class Harness:
 
     async def staff_text(self, text) -> None:
         await self.text(text, chat_id=self.point.config.staff_chat_id, chat_type="supergroup", user_id=500)
+
+    async def manager_text(self, text) -> None:
+        """Сообщение доверенного менеджера в его личном чате с ботом."""
+        await self.text(text, chat_id=MANAGER_ID, user_id=MANAGER_ID)
+
+    async def manager_tap(self, data) -> None:
+        """Нажатие кнопки в личном чате доверенного менеджера."""
+        await self.tap(data, chat_id=MANAGER_ID, user_id=MANAGER_ID, name="Менеджер")
 
     async def place_order(self, name="Иван", minutes="15") -> dict:
         """Полный заказ от клиента до чата сотрудников. Возвращает заказ из базы."""
