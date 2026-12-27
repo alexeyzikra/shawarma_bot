@@ -44,10 +44,11 @@ def test_manager_creates_and_sends_broadcast_from_private_chat(tmp_path):
 
         buttons = h.session.last_keyboard(MANAGER_ID)
         all_button = next(data for data in buttons if data.endswith(":all"))
-        assert "👥 Все — 1" in h.session.buttons_text(MANAGER_ID)  # сам менеджер в аудиторию не входит
+        # Менеджер тоже получает рекламу: так он видит, как она выглядит и доходит ли.
+        assert "👥 Все — 2" in h.session.buttons_text(MANAGER_ID)
         await h.manager_tap(all_button)
 
-        assert "Получателей: 1" in h.session.last_in(MANAGER_ID)
+        assert "Получателей: 2" in h.session.last_in(MANAGER_ID)
         assert "Скидка 20% на всё!" in h.session.texts_in(MANAGER_ID)  # предпросмотр
         assert "Не получать уведомления о новинках и акциях" in h.session.last_in(MANAGER_ID)
         confirm_button = next(
@@ -56,7 +57,7 @@ def test_manager_creates_and_sends_broadcast_from_private_chat(tmp_path):
         await h.manager_tap(confirm_button)
 
         campaign = await h.point.db.get_broadcast(1)
-        assert campaign["status"] == "queued" and campaign["total"] == 1
+        assert campaign["status"] == "queued" and campaign["total"] == 2
         assert "Рассылка #1 запущена" in h.session.last_in(MANAGER_ID)
         assert h.session.last_keyboard(MANAGER_ID) == ["bc:s:1"]
 
@@ -64,9 +65,11 @@ def test_manager_creates_and_sends_broadcast_from_private_chat(tmp_path):
             pass
 
         assert "Скидка 20% на всё!" in h.session.sent_to(CLIENT_ID)
+        assert h.session.sent_to(MANAGER_ID).count("Скидка 20% на всё!") == 2  # предпросмотр и сама рассылка
         assert h.session.last_keyboard(CLIENT_ID) == ["unsub"]
         assert h.session.buttons_text(CLIENT_ID) == [UNSUBSCRIBE_BUTTON]
         assert "Рассылка #1 завершена" in h.session.last_in(MANAGER_ID)
+        assert "Отправлено: 2" in h.session.last_in(MANAGER_ID)
         assert (await h.point.db.get_broadcast(1))["status"] == "done"
         assert await h.point.db.outbox_pending() == []
         await h.stop()

@@ -76,12 +76,17 @@ async def command_check() -> int:
             home / "points" / config.slug / "marketing.toml"
         )
         if marketing_error:
-            print(f"    ❌ рассылки: {marketing_error}")
+            print(f"    ❌ marketing.toml: {marketing_error}")
             problems += 1
-        elif marketing.manager_ids:
-            print(f"    ✅ рассылки: доверенных менеджеров — {len(marketing.manager_ids)}")
         else:
-            print("    ℹ️ рассылки выключены: manager_ids пуст")
+            if marketing.manager_ids:
+                print(f"    ✅ рассылки: доверенных менеджеров — {len(marketing.manager_ids)}")
+            else:
+                print("    ℹ️ рассылки выключены: manager_ids пуст")
+            if marketing.stats_ids:
+                print(f"    ✅ статистика: доверенных лиц — {len(marketing.stats_ids)}")
+            else:
+                print("    ℹ️ статистика в личке выключена: stats_ids пуст")
         problem = await check_online(config.token, config.staff_chat_id)
         if problem:
             if "Unauthorized" in problem:
@@ -144,7 +149,7 @@ async def command_chats(slug: str) -> int:
 
 
 async def command_admins(slug: str) -> int:
-    """Показывает числовые ID людей из чата сотрудников: пригодятся для manager_ids."""
+    """Показывает числовые ID людей из чата сотрудников: пригодятся для списков доверенных."""
     home = base_dir()
     configs, errors = load_points(home / "points")
     config = next((item for item in configs if item.slug == slug), None)
@@ -225,7 +230,10 @@ async def command_admins(slug: str) -> int:
         lines.extend(actor_lines)
 
     lines.append("")
-    lines.append("Добавь нужные numeric ID в manager_ids в points/<точка>/marketing.toml.")
+    lines.append(
+        "Добавь нужные numeric ID в manager_ids (рассылки) или stats_ids (статистика) "
+        "в points/<точка>/marketing.toml."
+    )
     print("\n".join(lines))
     return 0
 

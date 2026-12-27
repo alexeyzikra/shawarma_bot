@@ -1,4 +1,4 @@
-"""Рассылки клиентам: настройки доверенных менеджеров и сегменты аудитории.
+"""Рассылки клиентам: настройки доверенных людей и сегменты аудитории.
 
 Реклама не должна влиять на заказы, поэтому здесь только чтение данных и
 понятные правила отбора. Отправкой занимается app/broadcast.py.
@@ -29,19 +29,37 @@ MAX_BROADCAST_TEXT = 4000
 
 @dataclass(frozen=True)
 class MarketingConfig:
-    """Кто может запускать рассылки и как считаются лояльные.
+    """Кто может запускать рассылки, смотреть статистику и как считаются лояльные.
 
     Пустой список manager_ids — рассылки выключены. Это защита от того, что
-    файл забыли заполнить после установки.
+    файл забыли заполнить после установки. Пустой stats_ids — выключена
+    статистика в личном чате. Списки независимые: доверие к рекламе не даёт
+    доступа к выручке и наоборот.
     """
 
     manager_ids: tuple[int, ...] = ()
+    stats_ids: tuple[int, ...] = ()
     loyal_min_orders: int = 3
     loyal_within_days: int = 45
     loyal_min_total: int = 5000  # копейки: 50 BYN
 
     def is_manager(self, user_id: int) -> bool:
         return user_id in self.manager_ids
+
+    def is_stats_viewer(self, user_id: int) -> bool:
+        return user_id in self.stats_ids
+
+
+def _parse_ids(name: str, values) -> tuple[tuple[int, ...], str | None]:
+    if not isinstance(values, list):
+        return (), f"{name} должен быть списком числовых Telegram ID"
+    parsed: list[int] = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            return (), f"{name}: неверный Telegram ID {value!r}"
+        if value not in parsed:
+            parsed.append(value)
+    return tuple(parsed), None
 
 
 def load_marketing_config(path: Path) -> tuple[MarketingConfig, str | None]:
@@ -57,19 +75,16 @@ def load_marketing_config(path: Path) -> tuple[MarketingConfig, str | None]:
     def broken(message: str) -> tuple[MarketingConfig, str]:
         return MarketingConfig(), message
 
-    unknown = set(raw) - {"manager_ids", "loyalty"}
+    unknown = set(raw) - {"manager_ids", "stats_ids", "loyalty"}
     if unknown:
         return broken(f"неизвестные поля {sorted(unknown)}")
 
-    manager_ids = raw.get("manager_ids", [])
-    if not isinstance(manager_ids, list):
-        return broken("manager_ids должен быть списком числовых Telegram ID")
-    parsed_ids: list[int] = []
-    for value in manager_ids:
-        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-            return broken(f"manager_ids: неверный Telegram ID {value!r}")
-        if value not in parsed_ids:
-            parsed_ids.append(value)
+    manager_ids, problem = _parse_ids("manager_ids", raw.get("manager_ids", []))
+    if problem:
+        return broken(problem)
+    stats_ids, problem = _parse_ids("stats_ids", raw.get("stats_ids", []))
+    if problem:
+        return broken(problem)
 
     section = raw.get("loyalty", {})
     if not isinstance(section, dict):
@@ -99,7 +114,8 @@ def load_marketing_config(path: Path) -> tuple[MarketingConfig, str | None]:
 
     return (
         MarketingConfig(
-            manager_ids=tuple(parsed_ids),
+            manager_ids=manager_ids,
+            stats_ids=stats_ids,
             loyal_min_orders=min_orders,
             loyal_within_days=within_days,
             loyal_min_total=min_total,
@@ -131,14 +147,14 @@ def audience_note(kind: str, config: MarketingConfig) -> str:
 async def audience_ids(db, kind: str, config: MarketingConfig, now: int) -> list[int]:
     """Возвращает отсортированный список получателей сегмента.
 
-    Отказавшихся от рассылок, уже недоступных в Telegram и самих доверенных
-    менеджеров в рекламу не включаем.
+    Отказавшихся от рассылок и уже недоступных в Telegram в рекламу не включаем.
+    Доверенные менеджеры и зрители статистики получают рассылку наравне со
+    всеми: так они видят, как реклама выглядит и доходит ли до остальных.
     """
     if kind not in AUDIENCE_KINDS:
         raise ValueError(f"неизвестная аудитория: {kind}")
 
     excluded = await db.marketing_excluded_ids()
-    excluded.update(config.manager_ids)
 
     if kind == AUDIENCE_ALL:
         ids = await db.all_client_ids()

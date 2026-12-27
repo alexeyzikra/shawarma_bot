@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ALPHA, BETA, REVOKED, ALERT = token(1), token(2), token(3), token(4)
 STAFF_ALPHA, STAFF_BETA = -1001, -1002
 CLIENT = 777
+OWNER = 700
 
 
 class FakeTelegramServer:
@@ -55,11 +56,17 @@ class FakeTelegramServer:
         self.next_update += 1
         self.queues.setdefault(bot_token, []).append(update)
 
-    def push_text(self, bot_token: str, text: str, chat_id: int = CLIENT, chat_type: str = "private") -> None:
+    def push_text(
+        self, bot_token: str, text: str, chat_id: int = CLIENT, chat_type: str = "private",
+        user_id: int | None = None,
+    ) -> None:
         self.push(bot_token, {"message": {
             "message_id": self.next_update, "date": int(time.time()),
             "chat": {"id": chat_id, "type": chat_type},
-            "from": {"id": CLIENT, "is_bot": False, "first_name": "Клиент", "username": "client"},
+            "from": {
+                "id": CLIENT if user_id is None else user_id,
+                "is_bot": False, "first_name": "Клиент", "username": "client",
+            },
             "text": text,
         }})
 
@@ -146,7 +153,8 @@ def make_home(tmp_path: Path) -> Path:
         return directory
 
     point("alpha", "Альфа", ALPHA, STAFF_ALPHA)
-    point("beta", "Бета", BETA, STAFF_BETA)
+    beta = point("beta", "Бета", BETA, STAFF_BETA)
+    (beta / "marketing.toml").write_text(f"stats_ids = [{OWNER}]\n", encoding="utf-8")
     point("revoked", "Отозванная", REVOKED, -1003)
     broken = point("broken", "Сломанная", token(5), -1004)
     (broken / "menu.toml").write_text("[[category]\nэто не TOML", encoding="utf-8")
@@ -240,13 +248,13 @@ def test_real_process_end_to_end(tmp_path):
             server.push_tap(BETA, "o:r:1", STAFF_BETA, "supergroup")
             await wait_for(lambda: "можно забирать" in str(server.sent(BETA, CLIENT)), "сообщение о готовности")
 
-            # 4б. Стоп-лист и статистика в служебных чатах.
+            # 4б. Стоп-лист в служебном чате, статистика — только в личке доверенного лица.
             server.push_text(BETA, "/stop", STAFF_BETA, "supergroup")
             await wait_for(lambda: "в стоп-листе" in str(server.sent(BETA, STAFF_BETA)), "экран стоп-листа")
             server.push_tap(BETA, "st:d:2", STAFF_BETA, "supergroup")
             await wait_for(lambda: "🚫 Лимонад" in buttons_of(server.sent(BETA, STAFF_BETA)), "позицию в стопе")
-            server.push_text(BETA, "/stats", STAFF_BETA, "supergroup")
-            await wait_for(lambda: "Заказов через бота: 1" in str(server.sent(BETA, STAFF_BETA)), "статистику")
+            server.push_text(BETA, "/stats", OWNER, "private", user_id=OWNER)
+            await wait_for(lambda: "Заказов через бота: 1" in str(server.sent(BETA, OWNER)), "статистику в личке")
 
             # 4в. Важное событие: новое сообщение ответом на заказ, из очереди через настоящий HTTP.
             server.push_tap(ALPHA, "dish:2")

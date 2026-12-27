@@ -25,6 +25,7 @@ def test_marketing_config_reads_values_and_skips_duplicates(tmp_path):
     path = tmp_path / "marketing.toml"
     path.write_text(
         "manager_ids = [123, 123, 456]\n\n"
+        "stats_ids = [789, 789]\n\n"
         "[loyalty]\n"
         "min_orders = 5\n"
         "within_days = 30\n"
@@ -34,17 +35,22 @@ def test_marketing_config_reads_values_and_skips_duplicates(tmp_path):
     config, error = load_marketing_config(path)
     assert error is None
     assert config.manager_ids == (123, 456)
+    assert config.stats_ids == (789,)
     assert config.loyal_min_orders == 5
     assert config.loyal_within_days == 30
     assert config.loyal_min_total == 6050
     assert config.is_manager(123)
     assert not config.is_manager(124)
+    assert config.is_stats_viewer(789)
+    assert not config.is_manager(789)
+    assert not config.is_stats_viewer(123)
 
 
 def test_missing_marketing_config_is_valid_but_disables_broadcasts(tmp_path):
     config, error = load_marketing_config(tmp_path / "нет-файла.toml")
     assert error is None
     assert config.manager_ids == ()
+    assert config.stats_ids == ()
     assert config.loyal_min_orders == 3
     assert config.loyal_within_days == 45
     assert config.loyal_min_total == 5000
@@ -56,6 +62,9 @@ def test_missing_marketing_config_is_valid_but_disables_broadcasts(tmp_path):
         'manager_ids = ["@username"]',
         "manager_ids = [0]",
         "manager_ids = [True]",
+        'stats_ids = ["@username"]',
+        "stats_ids = [0]",
+        "stats_ids = [True]",
         'manager_ids = [123]\nнеизвестное = 1',
         "manager_ids = [123]\n[loyalty]\nmin_orders = 0",
         "manager_ids = [123]\n[loyalty]\nwithin_days = 1.5",
@@ -69,6 +78,7 @@ def test_broken_marketing_config_disables_broadcasts(tmp_path, text):
     config, error = load_marketing_config(path)
     assert error
     assert config.manager_ids == ()
+    assert config.stats_ids == ()
 
 
 def test_audience_segments_and_loyalty_rules(tmp_path):
@@ -105,8 +115,10 @@ def test_audience_segments_and_loyalty_rules(tmp_path):
         rows += [order(106, "declined", 5000, 5), order(106, "cancelled", 5000, 4)]
         # 108 и 109: успешные заказы, но отписались/недоступны.
         rows += [order(108, "done", 5000, 5), order(109, "done", 5000, 5)]
-        # 999: доверенный менеджер, в рекламу не попадает.
+        # 999: доверенный менеджер — получает рекламу как обычный клиент.
         rows += [order(999, "done", 5000, 5)]
+        # 998: зритель статистики — тоже получает рекламу.
+        rows += [order(998, "done", 5000, 5)]
 
         conn = sqlite3.connect(db.path)
         with conn:
@@ -127,12 +139,14 @@ def test_audience_segments_and_loyalty_rules(tmp_path):
         await db.marketing_unreachable(109, now)
         await db.remember_client(999, "manager", now)
 
-        config = MarketingConfig(manager_ids=(999,))
+        config = MarketingConfig(manager_ids=(999,), stats_ids=(998,))
         assert await audience_ids(db, AUDIENCE_ALL, config, now) == [
-            101, 102, 103, 104, 105, 106, 107, 110,
+            101, 102, 103, 104, 105, 106, 107, 110, 998, 999,
         ]
-        assert await audience_ids(db, AUDIENCE_ORDERED, config, now) == [101, 102, 103, 104, 105]
-        assert await audience_ids(db, AUDIENCE_LOYAL, config, now) == [101, 102, 103]
+        assert await audience_ids(db, AUDIENCE_ORDERED, config, now) == [
+            101, 102, 103, 104, 105, 998, 999,
+        ]
+        assert await audience_ids(db, AUDIENCE_LOYAL, config, now) == [101, 102, 103, 998, 999]
         await db.close()
 
     scenario(run())

@@ -1,28 +1,18 @@
-"""Статистика и снятие блокировки клиента. Работает в чате сотрудников, где состоит и менеджер."""
+"""Снятие блокировки клиента. Работает в чате сотрудников, где состоит и менеджер.
+
+Статистика живёт отдельно — в личном чате с ботом и только для доверенных
+лиц из stats_ids, чтобы выручку не видел весь персонал.
+"""
 
 from aiogram import Bot, F, Router
-from aiogram.filters import Command, CommandObject
+from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app.handlers.staff import in_staff_chat
 from app.outbox import flush_outbox, to_client, to_staff
 from app.point import Point
 from app.rules import customer_block
-from app.stats import last_days_report
 from app.telegram import ack, show, show_keyboard
-
-MAX_STATS_DAYS = 366
-
-
-async def stats_command(message: Message, command: CommandObject, point: Point) -> None:
-    """/stats — за 7 дней, /stats 30 — за 30 дней."""
-    argument = (command.args or "7").strip()
-    if not argument.isdecimal() or not 1 <= int(argument) <= MAX_STATS_DAYS:
-        await message.answer(f"Укажите число дней от 1 до {MAX_STATS_DAYS}, например: /stats 30")
-        return
-    orders = await point.db.list_orders()
-    await message.answer(last_days_report(point.name, orders, point.now(), int(argument)))
-
 
 async def blocked_list(point: Point) -> tuple[str, InlineKeyboardMarkup | None]:
     rows, lines = [], []
@@ -84,7 +74,6 @@ def build_reports_router() -> Router:
     router = Router(name="reports")
     router.message.filter(in_staff_chat)
     router.callback_query.filter(in_staff_chat)
-    router.message.register(stats_command, Command("stats"))
     router.message.register(blocked_command, Command("blocked"))
     router.callback_query.register(unblock, F.data.startswith("m:ub:") | F.data.startswith("m:ul:"))
     return router

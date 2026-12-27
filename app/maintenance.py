@@ -9,6 +9,13 @@ import asyncio
 from datetime import timedelta
 
 from aiogram import Bot
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
 
 from app.orders import (
     ACCEPTED,
@@ -26,6 +33,7 @@ from app.orders import order_text, staff_keyboard
 from app.point import REPOST_FLAG, Point
 from app.stats import week_start, weekly_report
 from app.stoplist import describe_stopped, stop_reminder_keyboard
+from app.telegram import send_reliably
 
 # Заказ в статусе sending дольше этого срока: процесс упал в момент отправки.
 SENDING_TIMEOUT = 180
@@ -149,21 +157,48 @@ async def morning_stop_reminder(point: Point, bot: Bot) -> None:
     await point.db.enqueue([to_staff(None, text, stop_reminder_keyboard())], point.timestamp())
 
 
+def weekly_report_key(user_id: int) -> str:
+    """Отметка о последней отправленной сводке конкретному человеку."""
+    return f"weekly_report_week:{user_id}"
+
+
 async def send_weekly_report(point: Point, bot: Bot) -> None:
-    """Раз в неделю. Если в понедельник бот не работал, сводка уйдёт, как только он запустится."""
+    """Раз в неделю — каждому доверенному зрителю статистики в личку.
+
+    Если в понедельник бот не работал, сводка уйдёт, как только он запустится.
+    Отметка хранится для каждого получателя отдельно: одному человеку отчёт не
+    придёт дважды, а недоступный получатель не помешает отправить остальным.
+    """
     now = point.now()
     monday = week_start(now)
     if now < monday + timedelta(hours=WEEKLY_REPORT_HOUR):
         return
     week = monday.strftime("%Y-%m-%d")
-    if await point.db.get_setting("weekly_report_week") == week:
+    recipients = [
+        user_id
+        for user_id in point.marketing.stats_ids
+        if await point.db.get_setting(weekly_report_key(user_id)) != week
+    ]
+    if not recipients:
         return
     orders = await point.db.list_orders()
     # Точка, начавшая работу на этой неделе, не должна получать отчёт с нулями за прошлую.
-    if any(order["created_at"] < monday.timestamp() for order in orders):
-        text = weekly_report(point.name, orders, monday)
-        await point.db.enqueue([to_staff(None, text)], point.timestamp())
-    await point.db.set_setting("weekly_report_week", week)
+    if not any(order["created_at"] < monday.timestamp() for order in orders):
+        for user_id in recipients:
+            await point.db.set_setting(weekly_report_key(user_id), week)
+        return
+    text = weekly_report(point.name, orders, monday)
+    for user_id in recipients:
+        try:
+            await send_reliably(bot, user_id, text)
+        except (TelegramForbiddenError, TelegramBadRequest) as error:
+            # Не открыл бота или заблокировал его: на этой неделе уже не доставить.
+            point.log.warning("Недельная сводка не доставлена %s: %s", user_id, error)
+        except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter) as error:
+            # Временный сбой: не отмечаем неделю, повторим при следующем проходе.
+            point.log.warning("Недельная сводка ждёт связи с Telegram: %s", error)
+            return
+        await point.db.set_setting(weekly_report_key(user_id), week)
 
 
 async def cleanup_rate_events(point: Point, bot: Bot) -> None:

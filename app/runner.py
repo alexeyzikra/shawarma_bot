@@ -40,6 +40,7 @@ from app.handlers.client import build_client_router
 from app.handlers.errors import on_error
 from app.handlers.reports import build_reports_router
 from app.handlers.staff import build_staff_router
+from app.handlers.stats import build_stats_router
 from app.heartbeat import heartbeat
 from app.logs import mask_tokens
 from app.marketing import load_marketing_config
@@ -140,9 +141,10 @@ def build_dispatcher(point: Point) -> tuple[Dispatcher, InFlight]:
     dispatcher.message.outer_middleware(TrackUsers(point))
     dispatcher.callback_query.outer_middleware(TrackUsers(point))
     # Порядок важен: сначала чат сотрудников, потом клиент. Сообщение из чужого чата
-    # не подойдёт первым двум наборам и дойдёт до клиентского, который работает только в личке.
+    # не подойдёт первым наборам и дойдёт до клиентского, который работает только в личке.
     dispatcher.include_router(build_staff_router())
     dispatcher.include_router(build_reports_router())
+    dispatcher.include_router(build_stats_router())
     dispatcher.include_router(build_broadcast_router())
     dispatcher.include_router(build_client_router())
     dispatcher.include_router(build_fallback_router())
@@ -202,39 +204,48 @@ async def prepare_bot(point: Point, bot: Bot) -> None:
         await bot.set_my_commands(
             [
                 BotCommand(command="stop", description="Стоп-лист: что закончилось"),
-                BotCommand(command="stats", description="Статистика за 7 дней"),
                 BotCommand(command="blocked", description="Заблокированные клиенты"),
                 BotCommand(command="help", description="Как работать с заказами"),
             ],
             scope=BotCommandScopeChat(chat_id=await point.staff_chat_id()),
         )
-        # Доверенные менеджеры видят /broadcast в меню личного чата с ботом.
-        # Если менеджер ещё не открывал чат, Telegram такую настройку отклонит —
-        # это не мешает ему просто написать /broadcast.
+        # В личном чате у каждого доверенного человека свои подсказки: менеджеры
+        # видят /broadcast, зрители статистики — /stats. Списки независимые, поэтому
+        # один человек может получить обе команды. Если чат с ботом ещё не открыт,
+        # Telegram такую настройку отклонит — это не мешает просто написать команду.
+        private_commands: dict[int, list[BotCommand]] = {}
         for manager_id in point.marketing.manager_ids:
+            private_commands.setdefault(manager_id, []).append(
+                BotCommand(command="broadcast", description="Рассылка клиентам")
+            )
+        for stats_id in point.marketing.stats_ids:
+            private_commands.setdefault(stats_id, []).append(
+                BotCommand(command="stats", description="Статистика за 7 дней")
+            )
+        for user_id, extra_commands in private_commands.items():
             try:
                 await bot.set_my_commands(
                     [
                         BotCommand(command="start", description="Начать заказ / открыть меню"),
                         BotCommand(command="support", description="Сообщить о проблеме"),
-                        BotCommand(command="broadcast", description="Рассылка клиентам"),
+                        *extra_commands,
                     ],
-                    scope=BotCommandScopeChat(chat_id=manager_id),
+                    scope=BotCommandScopeChat(chat_id=user_id),
                 )
             except TelegramBadRequest as error:
                 # Telegram не знает личный чат, пока человек не нажал /start.
-                # Это не ошибка: /broadcast всё равно заработает, как только он откроет бота.
+                # Это не ошибка: команда заработает, как только он откроет бота.
                 if "chat not found" in str(error).lower():
                     point.log.info(
-                        "Менеджер %s ещё не открывал чат с ботом: подсказка /broadcast не добавлена",
-                        manager_id,
+                        "Пользователь %s ещё не открывал чат с ботом: подсказки команд не добавлены",
+                        user_id,
                     )
                 else:
                     point.log.warning(
-                        "Не удалось добавить команды менеджеру %s: %s", manager_id, describe_error(error)
+                        "Не удалось добавить команды пользователю %s: %s", user_id, describe_error(error)
                     )
             except Exception as error:  # noqa: BLE001 - необязательная подсказка команд
-                point.log.warning("Не удалось добавить команды менеджеру %s: %s", manager_id, error)
+                point.log.warning("Не удалось добавить команды пользователю %s: %s", user_id, error)
     except Exception as error:  # noqa: BLE001 - без подсказки команд заказы всё равно принимаются
         point.log.warning("Подготовка бота прошла не полностью: %s", describe_error(error))
     await check_staff_chat(point, bot)

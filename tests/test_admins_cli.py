@@ -65,6 +65,7 @@ def test_admins_shows_humans_and_known_staff_without_bots(tmp_path, monkeypatch,
     assert "id=222" not in output  # сам бот в список менеджеров не попадает
     assert "id=500 — Петя @petya" in output
     assert "manager_ids" in output
+    assert "stats_ids" in output
 
 
 def test_admins_reports_unknown_point(tmp_path, monkeypatch, capsys):
