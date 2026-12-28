@@ -17,7 +17,7 @@ from datetime import datetime
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 
 from app.backup import make_backup, send_backup
-from app.config import TOKEN_RE, base_dir, load_points, load_settings
+from app.config import TOKEN_RE, base_dir, load_default_privacy, load_points, load_settings
 from app.db import Database
 from app.logs import mask_tokens, setup_logging
 from app.marketing import load_marketing_config
@@ -62,7 +62,11 @@ async def command_check() -> int:
         else:
             print("  ✅ всё в порядке")
 
-    configs, errors = load_points(home / "points")
+    privacy, privacy_error = load_default_privacy(home / "settings.toml")
+    if privacy_error:
+        print(f"  ❌ {privacy_error}")
+        problems += 1
+    configs, errors = load_points(home / "points", privacy)
     print("\nТочки:")
     if not configs and not errors:
         print("  в папке points/ ничего нет")
@@ -87,6 +91,10 @@ async def command_check() -> int:
                 print(f"    ✅ статистика: доверенных лиц — {len(marketing.stats_ids)}")
             else:
                 print("    ℹ️ статистика в личке выключена: stats_ids пуст")
+        if config.privacy:
+            print(f"    ✅ политика: {config.privacy.url} (версия {config.privacy.version})")
+        else:
+            print("    ⚠️ политика не настроена: клиентов не спрашиваем о согласии, см. [privacy] в settings.toml")
         problem = await check_online(config.token, config.staff_chat_id)
         if problem:
             if "Unauthorized" in problem:

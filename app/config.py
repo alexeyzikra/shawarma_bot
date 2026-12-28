@@ -9,6 +9,7 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.hours import Schedule, parse_schedule
@@ -64,6 +65,18 @@ class Timers:
 
 
 @dataclass(frozen=True)
+class Privacy:
+    """Политика конфиденциальности, которую клиент принимает перед первым заказом.
+
+    Согласие действует для пары «ссылка + версия». Поменялось любое из двух —
+    бот спросит всех клиентов заново.
+    """
+
+    url: str
+    version: int = 1
+
+
+@dataclass(frozen=True)
 class PointConfig:
     slug: str  # имя папки точки, например shaurma_primer
     name: str  # название для клиентов
@@ -74,6 +87,7 @@ class PointConfig:
     schedule: Schedule
     limits: Limits = field(default_factory=Limits)
     timers: Timers = field(default_factory=Timers)
+    privacy: Privacy | None = None  # None — политика не настроена, согласие не спрашиваем
 
 
 def load_settings(path: Path) -> tuple[Settings, str | None]:
@@ -92,6 +106,7 @@ def load_settings(path: Path) -> tuple[Settings, str | None]:
         "healthcheck_url",
         "support_global_limit",
         "support_global_window_minutes",
+        "privacy",  # читает load_default_privacy
     }
     unknown = set(raw) - allowed
     token, chat_id = raw.get("alert_bot_token"), raw.get("dev_chat_id")
@@ -121,6 +136,55 @@ def load_settings(path: Path) -> tuple[Settings, str | None]:
         ),
         None,
     )
+
+
+def parse_privacy(raw, where: str) -> Privacy | None:
+    """Раздел [privacy]. Одинаковый в settings.toml и point.toml."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: [privacy] должен быть разделом с полями url и version")
+    unknown = set(raw) - {"url", "version"}
+    if unknown:
+        raise ConfigError(f"{where}, [privacy]: неизвестные поля {sorted(unknown)}")
+    url = raw.get("url")
+    if not isinstance(url, str) or not _is_public_link(url):
+        # Неверную ссылку Telegram не примет в кнопку, и клиент не увидел бы экран вообще.
+        raise ConfigError(f"{where}, [privacy]: url должен быть ссылкой вида https://сайт/страница")
+    version = raw.get("version", 1)
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise ConfigError(f"{where}, [privacy]: version должно быть целым числом не меньше 1")
+    return Privacy(url=url, version=version)
+
+
+def _is_public_link(url: str) -> bool:
+    if any(char.isspace() for char in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+    except ValueError:
+        return False
+    return parts.scheme == "https" and "." in host.strip(".")
+
+
+def load_default_privacy(path: Path) -> tuple[Privacy | None, str | None]:
+    """Общая политика из settings.toml: действует для точек без своего раздела [privacy].
+
+    Читается отдельно от load_settings, чтобы ошибка в ссылке не выключала
+    оповещения о сбоях, а ошибка в служебном токене — экран согласия.
+    """
+    try:
+        with path.open("rb") as file:
+            raw = tomllib.load(file)
+    except FileNotFoundError:
+        return None, None  # об этом уже сообщает load_settings
+    except tomllib.TOMLDecodeError as error:
+        return None, f"{path.name}: ошибка в синтаксисе ({error}): общая политика не прочитана"
+    try:
+        return parse_privacy(raw.get("privacy"), path.name), None
+    except ConfigError as error:
+        return None, str(error)
 
 
 def _chat_id(raw: dict, key: str) -> int:
@@ -207,7 +271,7 @@ def _parse_timers(raw) -> Timers:
     )
 
 
-def _load_point(directory: Path) -> PointConfig | None:
+def _load_point(directory: Path, default_privacy: Privacy | None = None) -> PointConfig | None:
     """Читает одну точку. None — точка выключена. ConfigError — точка с ошибкой."""
     slug = directory.name
     if not SLUG_RE.match(slug):
@@ -222,7 +286,7 @@ def _load_point(directory: Path) -> PointConfig | None:
     except tomllib.TOMLDecodeError as error:
         raise ConfigError(f"point.toml: ошибка в синтаксисе: {error}") from None
 
-    allowed = {"name", "token", "staff_chat_id", "timezone", "enabled", "hours", "limits", "timers"}
+    allowed = {"name", "token", "staff_chat_id", "timezone", "enabled", "hours", "limits", "timers", "privacy"}
     unknown = set(raw) - allowed
     if unknown:
         raise ConfigError(f"point.toml: неизвестные поля {sorted(unknown)} (опечатка?)")
@@ -256,11 +320,17 @@ def _load_point(directory: Path) -> PointConfig | None:
         schedule=parse_schedule(raw.get("hours")),
         limits=_parse_limits(raw.get("limits")),
         timers=_parse_timers(raw.get("timers")),
+        privacy=parse_privacy(raw.get("privacy"), "point.toml") or default_privacy,
     )
 
 
-def load_points(points_dir: Path) -> tuple[list[PointConfig], dict[str, str]]:
-    """Читает все точки. Возвращает (рабочие точки, {точка: текст ошибки})."""
+def load_points(
+    points_dir: Path, default_privacy: Privacy | None = None
+) -> tuple[list[PointConfig], dict[str, str]]:
+    """Читает все точки. Возвращает (рабочие точки, {точка: текст ошибки}).
+
+    default_privacy — общая политика для точек, у которых нет своей.
+    """
     points: list[PointConfig] = []
     errors: dict[str, str] = {}
     if not points_dir.is_dir():
@@ -273,7 +343,7 @@ def load_points(points_dir: Path) -> tuple[list[PointConfig], dict[str, str]]:
         if not directory.is_dir() or directory.name.startswith(("_", ".")):
             continue
         try:
-            point = _load_point(directory)
+            point = _load_point(directory, default_privacy)
         except ConfigError as error:
             errors[directory.name] = str(error)
             continue

@@ -173,6 +173,17 @@ MIGRATIONS = [
     );
     CREATE INDEX rate_events_window ON rate_events (user_id, kind, at);
     """,
+    """
+    -- Кто, когда и какую политику конфиденциальности принял. Старые записи не
+    -- меняем и не удаляем при выходе новой версии: это подтверждение согласия.
+    CREATE TABLE privacy_consents (
+        user_id INTEGER NOT NULL,
+        url TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        accepted_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, url, version)
+    );
+    """,
 ]
 
 # Корзины, которых не трогали дольше этого срока, удаляются при запуске.
@@ -621,6 +632,29 @@ class Database:
                     _enqueue(conn, messages, now)
 
         await self._run(work)
+
+    # --- Согласие с политикой конфиденциальности ---
+
+    async def save_privacy_consent(self, user_id: int, url: str, version: int, now: int) -> None:
+        """Повторное нажатие «Принимаю» не меняет дату первого согласия."""
+
+        def work(conn):
+            with conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO privacy_consents (user_id, url, version, accepted_at) VALUES (?, ?, ?, ?)",
+                    (user_id, url, version, now),
+                )
+
+        await self._run(work)
+
+    async def privacy_consents(self, user_id: int) -> set[tuple[str, int]]:
+        """Все политики, которые принял клиент: пары (ссылка, версия)."""
+
+        def work(conn):
+            rows = conn.execute("SELECT url, version FROM privacy_consents WHERE user_id = ?", (user_id,)).fetchall()
+            return {(row["url"], row["version"]) for row in rows}
+
+        return await self._run(work)
 
     # --- Клиенты для рассылок ---
 

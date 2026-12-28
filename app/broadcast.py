@@ -20,6 +20,7 @@ from aiogram.exceptions import (
 )
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from app.consent import has_consent
 from app.marketing import UNSUBSCRIBE_BUTTON
 from app.point import Point
 from app.telegram import send_reliably
@@ -195,6 +196,10 @@ class TrackUsers(BaseMiddleware):
 
         now = self.point.timestamp()
         if chat.type == "private":
+            # До согласия с политикой ничего о человеке не храним. В момент
+            # согласия его запомнит accept_policy.
+            if not await has_consent(self.point, user.id):
+                return
             await self.point.db.remember_client(user.id, user.username, now)
         elif chat.id == await self.point.staff_chat_id():
             await self.point.db.remember_staff(user.id, user.username, user.full_name, now)

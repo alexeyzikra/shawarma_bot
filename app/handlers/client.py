@@ -27,6 +27,15 @@ from app.cart import (
     line_label,
     make_cart_key,
 )
+from app.consent import (
+    ACCEPT_PREFIX,
+    TELEGRAM_STANDARD_POLICY,
+    WITHOUT_CONSENT,
+    ConsentGate,
+    consent_screen,
+    policy_key,
+    policy_keyboard,
+)
 from app.keyboards import (
     cart_keyboard,
     categories_keyboard,
@@ -204,13 +213,48 @@ async def ask_minutes(send, state: FSMContext, point: Point) -> None:
 # --- Старт ---
 
 
-async def cmd_start(message: Message, state: FSMContext, point: Point) -> None:
-    await state.clear()
+def welcome_text(point: Point) -> str:
     closed = closed_text(point)
     note = f"\n\n⏰ {closed} Меню можно посмотреть уже сейчас." if closed else ""
+    return f"Привет! Это бот для предварительного заказа в «{point.name}» 🌯{note}\n\nВыберите категорию:"
+
+
+async def cmd_start(message: Message, state: FSMContext, point: Point) -> None:
+    await state.clear()
+    await message.answer(welcome_text(point), reply_markup=categories_keyboard(point.menu))
+
+
+# --- Политика конфиденциальности ---
+
+
+async def accept_policy(callback: CallbackQuery, state: FSMContext, point: Point) -> None:
+    """Клиент нажал «Принимаю»: запоминаем согласие и открываем меню."""
+    user = callback.from_user
+    privacy = point.config.privacy
+    if privacy is not None:
+        if callback.data.removeprefix(ACCEPT_PREFIX) != policy_key(privacy):
+            # Кнопка от прежней политики: согласие с ней не означает согласия с новой.
+            await show(callback, *await consent_screen(point, user.id))
+            await ack(callback)
+            return
+        now = point.timestamp()
+        await point.db.save_privacy_consent(user.id, privacy.url, privacy.version, now)
+        await point.db.remember_client(user.id, user.username, now)
+    # Политика могла обновиться посреди оформления: корзину клиента сохраняем.
+    await state.set_state(None)
+    cart = await get_cart(state, point)
+    await show(callback, welcome_text(point), categories_keyboard(point.menu, cart))
+    await ack(callback)
+
+
+async def privacy_command(message: Message, point: Point) -> None:
+    privacy = point.config.privacy
+    if privacy is None:
+        await message.answer(f"Для этого бота действует стандартная политика Telegram: {TELEGRAM_STANDARD_POLICY}")
+        return
     await message.answer(
-        f"Привет! Это бот для предварительного заказа в «{point.name}» 🌯{note}\n\nВыберите категорию:",
-        reply_markup=categories_keyboard(point.menu),
+        "Какие данные мы храним и зачем — в политике конфиденциальности:",
+        reply_markup=policy_keyboard(privacy, with_accept=False),
     )
 
 
@@ -733,15 +777,22 @@ def build_client_router() -> Router:
     router.message.filter(F.chat.type == "private")
     router.callback_query.filter(F.message.chat.type == "private")
 
+    # Без согласия с политикой доступно только то, что помечено WITHOUT_CONSENT: сама
+    # политика, поддержка и отмена уже сделанного заказа.
+    router.message.middleware(ConsentGate())
+    router.callback_query.middleware(ConsentGate())
+
     # Команды идут первыми, чтобы работать даже посреди оформления заказа.
     router.message.register(cmd_start, CommandStart())
-    router.message.register(support_command, Command("support"))
-    router.message.register(support_message, SupportStates.waiting_message)
+    router.message.register(privacy_command, Command("privacy"), flags=WITHOUT_CONSENT)
+    router.message.register(support_command, Command("support"), flags=WITHOUT_CONSENT)
+    router.message.register(support_message, SupportStates.waiting_message, flags=WITHOUT_CONSENT)
     router.message.register(process_name, OrderStates.waiting_name)
     router.message.register(process_minutes, OrderStates.waiting_minutes)
     router.message.register(fallback_message)
 
-    router.callback_query.register(support_button, F.data == "support")
+    router.callback_query.register(accept_policy, F.data.startswith(ACCEPT_PREFIX), flags=WITHOUT_CONSENT)
+    router.callback_query.register(support_button, F.data == "support", flags=WITHOUT_CONSENT)
     router.callback_query.register(show_promo, F.data == "promo")
     router.callback_query.register(switch_promo, F.data.in_({"promo:on", "promo:off"}))
     router.callback_query.register(show_categories, F.data == "categories")
@@ -759,7 +810,7 @@ def build_client_router() -> Router:
     router.callback_query.register(use_saved_name, F.data == "use_saved_name", OrderStates.waiting_name)
     router.callback_query.register(confirm_order, F.data == "confirm", OrderStates.confirm)
     router.callback_query.register(cancel_order, F.data == "cancel_order")
-    router.callback_query.register(client_cancels_order, F.data.startswith("co:c:"))
+    router.callback_query.register(client_cancels_order, F.data.startswith("co:c:"), flags=WITHOUT_CONSENT)
     router.callback_query.register(repeated_confirm, F.data == "confirm")
     router.callback_query.register(fallback_callback)
     return router

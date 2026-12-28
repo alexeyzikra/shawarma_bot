@@ -33,7 +33,7 @@ from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery
 
 from app.alerts import Alerts
 from app.broadcast import TrackUsers, broadcast_loop
-from app.config import PointConfig, base_dir, load_points, load_settings
+from app.config import PointConfig, base_dir, load_default_privacy, load_points, load_settings
 from app.db import Database
 from app.handlers.broadcast import build_broadcast_router
 from app.handlers.client import build_client_router
@@ -195,6 +195,7 @@ async def prepare_bot(point: Point, bot: Bot) -> None:
             [
                 BotCommand(command="start", description="Начать заказ / открыть меню"),
                 BotCommand(command="support", description="Сообщить о проблеме"),
+                BotCommand(command="privacy", description="Политика конфиденциальности"),
             ]
         )
         # Важно: drop_pending_updates=False. С True все нажатия, сделанные пока
@@ -228,6 +229,7 @@ async def prepare_bot(point: Point, bot: Bot) -> None:
                     [
                         BotCommand(command="start", description="Начать заказ / открыть меню"),
                         BotCommand(command="support", description="Сообщить о проблеме"),
+                        BotCommand(command="privacy", description="Политика конфиденциальности"),
                         *extra_commands,
                     ],
                     scope=BotCommandScopeChat(chat_id=user_id),
@@ -421,7 +423,10 @@ async def run_all() -> int:
     settings, settings_error = load_settings(home / "settings.toml")
     if settings_error:
         log.error("%s", settings_error)
-    configs, config_errors = load_points(home / "points")
+    privacy, privacy_error = load_default_privacy(home / "settings.toml")
+    if privacy_error:
+        log.error("%s", privacy_error)
+    configs, config_errors = load_points(home / "points", privacy)
     for slug, error in config_errors.items():
         log.error("Точка %s пропущена: %s", slug, error)
     if not configs and not config_errors:
@@ -433,6 +438,12 @@ async def run_all() -> int:
     summary = [f"🚀 Бот запущен. Работает точек: {len(configs)}"]
     summary += [f"• {config.name} ({config.slug})" for config in configs]
     summary += [f"🔴 Пропущена {slug}: {error}" for slug, error in config_errors.items()]
+    if privacy_error:
+        summary.append(f"⚠️ {privacy_error}")
+    without_policy = [config.slug for config in configs if config.privacy is None]
+    if without_policy:
+        log.warning("Политика конфиденциальности не настроена: %s", ", ".join(without_policy))
+        summary.append(f"⚠️ Не спрашивают согласие с политикой: {', '.join(without_policy)}")
     alerts.notify("\n".join(summary))
 
     stop = asyncio.Event()

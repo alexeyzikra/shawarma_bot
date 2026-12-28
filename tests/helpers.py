@@ -132,12 +132,12 @@ class FakeSession(BaseSession):
 
 def make_config(
     slug="a", number=1, staff=STAFF_A, name="Точка А", menu=MENU_A, tz="Europe/Minsk",
-    hours=ALL_DAY, limits=Limits(), timers=Timers(),
+    hours=ALL_DAY, limits=Limits(), timers=Timers(), privacy=None,
 ) -> PointConfig:
     return PointConfig(
         slug=slug, name=name, token=token(number), staff_chat_id=staff,
         timezone=ZoneInfo(tz), menu=parse_menu(menu), schedule=parse_schedule(hours),
-        limits=limits, timers=timers,
+        limits=limits, timers=timers, privacy=privacy,
     )
 
 
