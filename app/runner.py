@@ -195,7 +195,7 @@ async def prepare_bot(point: Point, bot: Bot) -> None:
             [
                 BotCommand(command="start", description="Начать заказ / открыть меню"),
                 BotCommand(command="support", description="Сообщить о проблеме"),
-                BotCommand(command="privacy", description="Политика конфиденциальности"),
+                BotCommand(command="privacy", description="Правила заказа и политика данных"),
             ]
         )
         # Важно: drop_pending_updates=False. С True все нажатия, сделанные пока
@@ -229,7 +229,7 @@ async def prepare_bot(point: Point, bot: Bot) -> None:
                     [
                         BotCommand(command="start", description="Начать заказ / открыть меню"),
                         BotCommand(command="support", description="Сообщить о проблеме"),
-                        BotCommand(command="privacy", description="Политика конфиденциальности"),
+                        BotCommand(command="privacy", description="Правила заказа и политика данных"),
                         *extra_commands,
                     ],
                     scope=BotCommandScopeChat(chat_id=user_id),

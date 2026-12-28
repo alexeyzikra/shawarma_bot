@@ -224,7 +224,7 @@ async def cmd_start(message: Message, state: FSMContext, point: Point) -> None:
     await message.answer(welcome_text(point), reply_markup=categories_keyboard(point.menu))
 
 
-# --- Политика конфиденциальности ---
+# --- Правила заказа и политика конфиденциальности ---
 
 
 async def accept_policy(callback: CallbackQuery, state: FSMContext, point: Point) -> None:
@@ -253,7 +253,7 @@ async def privacy_command(message: Message, point: Point) -> None:
         await message.answer(f"Для этого бота действует стандартная политика Telegram: {TELEGRAM_STANDARD_POLICY}")
         return
     await message.answer(
-        "Какие данные мы храним и зачем — в политике конфиденциальности:",
+        "Правила заказа и политика конфиденциальности — по ссылке:",
         reply_markup=policy_keyboard(privacy, with_accept=False),
     )
 

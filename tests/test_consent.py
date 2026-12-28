@@ -54,7 +54,9 @@ async def reopen(shop: Harness, tmp_path, privacy) -> Harness:
 async def test_first_start_asks_for_consent_then_opens_menu(shop):
     await shop.text("/start")
     screen = shop.session.last_screen()
-    assert "Точка А" in screen and "политике конфиденциальности" in screen
+    assert "Точка А" in screen
+    assert "правилами заказа" in screen and "обработкой ваших персональных данных" in screen
+    assert "сообщения о новинках и акциях" in screen and "отказаться" in screen
     assert "Выберите категорию" not in screen
     assert shop.session.buttons_text(CLIENT_ID) == [POLICY_BUTTON, ACCEPT_BUTTON]
     assert shop.session.requests[-1].reply_markup.inline_keyboard[0][0].url == POLICY.url
@@ -109,10 +111,10 @@ async def test_new_version_asks_again_and_keeps_cart(shop, tmp_path):
     shop = await reopen(shop, tmp_path, new)
     try:
         await shop.tap("cart")
-        assert "Мы обновили политику" in shop.session.last_screen()
+        assert "Мы обновили правила" in shop.session.last_screen()
         # Кнопка от старой версии не засчитывается за согласие с новой.
         await shop.tap(ACCEPT)
-        assert "Мы обновили политику" in shop.session.last_screen()
+        assert "Мы обновили правила" in shop.session.last_screen()
         await shop.tap(ACCEPT_PREFIX + policy_key(new))
         assert "🛒 Корзина ✅" in shop.session.buttons_text(CLIENT_ID)
         assert await shop.point.db.privacy_consents(CLIENT_ID) == {(POLICY.url, 1), (POLICY.url, 2)}
