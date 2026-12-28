@@ -687,6 +687,26 @@ class Database:
 
         await self._run(work)
 
+    async def marketing_opt_in(self, user_id: int) -> None:
+        """Клиент передумал и снова хочет получать новинки и акции."""
+
+        def work(conn):
+            with conn:
+                conn.execute("UPDATE bot_users SET opted_out_at = NULL WHERE user_id = ?", (user_id,))
+
+        await self._run(work)
+
+    async def marketing_opted_out(self, user_id: int) -> bool:
+        """Отказался ли клиент от новинок и акций."""
+
+        def work(conn):
+            row = conn.execute(
+                "SELECT 1 FROM bot_users WHERE user_id = ? AND opted_out_at IS NOT NULL", (user_id,)
+            ).fetchone()
+            return row is not None
+
+        return await self._run(work)
+
     async def marketing_excluded_ids(self) -> set[int]:
         """Кому рассылку не шлём: отказались или Telegram уже сказал, что бот недоступен."""
 

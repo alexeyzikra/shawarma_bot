@@ -34,8 +34,10 @@ from app.keyboards import (
     dishes_keyboard,
     extras_keyboard,
     name_keyboard,
+    promo_keyboard,
     sizes_keyboard,
 )
+from app.marketing import PROMO_OFF, PROMO_ON
 from app.orders import (
     READY,
     SENDING,
@@ -265,6 +267,24 @@ async def support_message(message: Message, state: FSMContext, point: Point) -> 
         return
     await state.set_state(None)
     await message.answer("Спасибо! Сообщение отправлено в техподдержку.\n\nЧтобы вернуться в меню, наберите /start")
+
+
+# --- Акции и новинки ---
+
+
+async def show_promo(callback: CallbackQuery, point: Point) -> None:
+    """Показывает, включены ли сообщения об акциях, и даёт переключить."""
+    opted_out = await point.db.marketing_opted_out(callback.from_user.id)
+    await show(callback, PROMO_OFF if opted_out else PROMO_ON, promo_keyboard(opted_out))
+    await ack(callback)
+
+
+async def switch_promo(callback: CallbackQuery, point: Point) -> None:
+    if callback.data == "promo:on":
+        await point.db.marketing_opt_in(callback.from_user.id)
+    else:
+        await point.db.marketing_opt_out(callback.from_user.id, point.timestamp())
+    await show_promo(callback, point)
 
 
 # --- Категории и блюда ---
@@ -722,6 +742,8 @@ def build_client_router() -> Router:
     router.message.register(fallback_message)
 
     router.callback_query.register(support_button, F.data == "support")
+    router.callback_query.register(show_promo, F.data == "promo")
+    router.callback_query.register(switch_promo, F.data.in_({"promo:on", "promo:off"}))
     router.callback_query.register(show_categories, F.data == "categories")
     router.callback_query.register(show_category_items, F.data.startswith("cat:"))
     router.callback_query.register(show_dish, F.data.startswith("dish:"))

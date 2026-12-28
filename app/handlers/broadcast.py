@@ -13,6 +13,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from app.keyboards import promo_return_keyboard
 from app.marketing import (
     AUDIENCE_ALL,
     AUDIENCE_KINDS,
@@ -113,7 +114,7 @@ async def cancel_command(message: Message, state: FSMContext) -> None:
 
 async def unsubscribe_command(message: Message, point: Point) -> None:
     await point.db.marketing_opt_out(message.from_user.id, point.timestamp())
-    await message.answer(UNSUBSCRIBE_DONE)
+    await message.answer(UNSUBSCRIBE_DONE, reply_markup=promo_return_keyboard())
 
 
 async def receive_text(message: Message, state: FSMContext, point: Point) -> None:
@@ -299,7 +300,9 @@ async def unsubscribe_button(callback: CallbackQuery, point: Point) -> None:
         await show_keyboard(callback, None)
     except Exception as error:  # noqa: BLE001 - сообщение могли переслать, кнопку убрать не обязаны
         point.log.debug("Не удалось убрать кнопку отписки: %s", error)
-    await callback.bot.send_message(callback.from_user.id, UNSUBSCRIBE_DONE)
+    await callback.bot.send_message(
+        callback.from_user.id, UNSUBSCRIBE_DONE, reply_markup=promo_return_keyboard()
+    )
 
 
 def build_broadcast_router() -> Router:

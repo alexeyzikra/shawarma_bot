@@ -3,6 +3,7 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.cart import format_price, line_label, make_cart_key
+from app.marketing import PROMO_BUTTON
 from app.menu import Dish, Menu
 from app.stoplist import dish_is_stopped, extra_item, size_is_stopped
 
@@ -26,8 +27,20 @@ def _cart_button_text(cart: dict) -> str:
 def categories_keyboard(menu: Menu, cart: dict | None = None) -> InlineKeyboardMarkup:
     rows = [[_button(category.title, f"cat:{category.id}")] for category in menu.categories.values()]
     rows.append([_button(_cart_button_text(cart or {}), "cart")])
+    rows.append([_button(PROMO_BUTTON, "promo")])
     rows.append([_button("🆘 Техподдержка", "support")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def promo_keyboard(opted_out: bool) -> InlineKeyboardMarkup:
+    """Экран «Акции и новинки»: кнопка предлагает противоположное тому, что включено сейчас."""
+    switch = _button("🔔 Получать", "promo:on") if opted_out else _button("🔕 Не получать", "promo:off")
+    return InlineKeyboardMarkup(inline_keyboard=[[switch], [_button("⬅️ Категории", "categories")]])
+
+
+def promo_return_keyboard() -> InlineKeyboardMarkup:
+    """Кнопка под подтверждением отписки: по ней можно вернуться к подписке."""
+    return InlineKeyboardMarkup(inline_keyboard=[[_button(PROMO_BUTTON, "promo")]])
 
 
 def dishes_keyboard(

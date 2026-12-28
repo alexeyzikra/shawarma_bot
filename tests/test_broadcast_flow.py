@@ -8,6 +8,9 @@ from aiogram.methods import SendMessage
 import app.broadcast as broadcast_module
 from app.broadcast import broadcast_step
 from app.marketing import (
+    PROMO_BUTTON,
+    PROMO_OFF,
+    PROMO_ON,
     UNSUBSCRIBE_BUTTON,
     UNSUBSCRIBE_DONE,
     MarketingConfig,
@@ -271,6 +274,59 @@ def test_unsubscribe_command_works_without_button(tmp_path):
         await h.text("/unsubscribe")
         assert CLIENT_ID in await h.point.db.marketing_excluded_ids()
         assert h.session.last_in(CLIENT_ID) == UNSUBSCRIBE_DONE
+        await h.stop()
+
+    scenario(run())
+
+
+def test_client_can_subscribe_again_after_unsubscribing(tmp_path):
+    async def run():
+        h = await Harness(make_config(), tmp_path).start()
+
+        async def audience():
+            return await audience_ids(h.point.db, "all", MarketingConfig(), h.point.timestamp())
+
+        await h.text("/start")
+        assert PROMO_BUTTON in h.session.buttons_text(CLIENT_ID)
+
+        # И кнопка под рекламой, и команда предлагают путь обратно.
+        for unsubscribe in (h.tap("unsub"), h.text("/unsubscribe")):
+            await unsubscribe
+            assert h.session.last_in(CLIENT_ID) == UNSUBSCRIBE_DONE
+            assert h.session.last_keyboard(CLIENT_ID) == ["promo"]
+            assert await audience() == []
+
+            # Обычные действия сами по себе не подписывают обратно.
+            await h.text("/start")
+            assert await audience() == []
+
+            await h.tap("promo")
+            assert h.session.last_screen() == PROMO_OFF
+            assert h.session.last_keyboard(CLIENT_ID) == ["promo:on", "categories"]
+            assert await audience() == []
+
+            await h.tap("promo:on")
+            assert h.session.last_screen() == PROMO_ON
+            assert h.session.last_keyboard(CLIENT_ID) == ["promo:off", "categories"]
+            assert await audience() == [CLIENT_ID]
+        await h.stop()
+
+    scenario(run())
+
+
+def test_promo_screen_can_turn_messages_off_and_keeps_cart(tmp_path):
+    async def run():
+        h = await Harness(make_config(), tmp_path).start()
+        await h.text("/start")
+        await h.tap("dish:3")
+        await h.tap("promo")
+        assert h.session.last_screen() == PROMO_ON
+        await h.tap("promo:off")
+        assert h.session.last_screen() == PROMO_OFF
+        assert CLIENT_ID in await h.point.db.marketing_excluded_ids()
+
+        await h.tap("categories")
+        assert "🛒 Корзина ✅" in h.session.buttons_text(CLIENT_ID)
         await h.stop()
 
     scenario(run())
