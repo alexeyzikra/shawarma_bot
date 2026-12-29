@@ -33,7 +33,7 @@ def categories_keyboard(menu: Menu, cart: dict | None = None) -> InlineKeyboardM
 
 
 def promo_keyboard(opted_out: bool) -> InlineKeyboardMarkup:
-    """Экран «Акции и новинки»: кнопка предлагает противоположное тому, что включено сейчас."""
+    """Экран «Уведомления об акциях»: кнопка предлагает противоположное тому, что включено сейчас."""
     switch = _button("🔔 Получать", "promo:on") if opted_out else _button("🔕 Не получать", "promo:off")
     return InlineKeyboardMarkup(inline_keyboard=[[switch], [_button("⬅️ Категории", "categories")]])
 

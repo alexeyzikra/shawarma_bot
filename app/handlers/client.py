@@ -313,7 +313,7 @@ async def support_message(message: Message, state: FSMContext, point: Point) -> 
     await message.answer("Спасибо! Сообщение отправлено в техподдержку.\n\nЧтобы вернуться в меню, наберите /start")
 
 
-# --- Акции и новинки ---
+# --- Уведомления об акциях ---
 
 
 async def show_promo(callback: CallbackQuery, point: Point) -> None:

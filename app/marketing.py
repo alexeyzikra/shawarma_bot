@@ -17,7 +17,7 @@ AUDIENCE_LOYAL = "loyal"
 AUDIENCE_KINDS = (AUDIENCE_ALL, AUDIENCE_ORDERED, AUDIENCE_LOYAL)
 
 UNSUBSCRIBE_BUTTON = "Не получать уведомления о новинках и акциях"
-PROMO_BUTTON = "🎁 Акции и новинки"
+PROMO_BUTTON = "🔔 Уведомления об акциях"
 UNSUBSCRIBE_DONE = (
     "Готово! Больше не будем присылать сообщения о новинках и акциях. "
     "Уведомления о ваших заказах продолжат приходить.\n\n"
